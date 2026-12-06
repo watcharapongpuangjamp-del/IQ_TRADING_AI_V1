@@ -1,0 +1,5 @@
+{
+  "tests/test_api_pytest.py::test_unknown_timeout_never_resubmits_and_blocks_new_orders_until_reconciled": true,
+  "tests/test_api_pytest.py::test_pending_order_auto_reconciles_before_new_trade_without_double_counting": true,
+  "tests/test_api_pytest.py::test_phase8_performance_backtest_diagnostics_and_five_step_live_gate": true
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude Keystore-wrapped credentials, integration settings, and local Room SQLite trade DB from Auto Backup -->
+    <exclude domain="sharedpref" path="iq_trading_secure_vault.xml" />
+    <exclude domain="file" path="datastore/iq_trading_integration_prefs.preferences_pb" />
+    <exclude domain="database" path="iq_trading_local_cache.db" />
+    <exclude domain="database" path="iq_trading_local_cache.db-wal" />
+    <exclude domain="database" path="iq_trading_local_cache.db-shm" />
+</full-backup-content>

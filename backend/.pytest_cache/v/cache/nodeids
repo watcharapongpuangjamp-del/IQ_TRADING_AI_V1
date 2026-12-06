@@ -1,0 +1,22 @@
+[
+  "tests/test_api_pytest.py::test_bearer_auth_enforced_when_configured",
+  "tests/test_api_pytest.py::test_candles_and_signal_pipeline",
+  "tests/test_api_pytest.py::test_emergency_stop_blocks_orders",
+  "tests/test_api_pytest.py::test_health_endpoint_defaults_to_simulation",
+  "tests/test_api_pytest.py::test_historical_candle_persistence_and_idempotent_ingest",
+  "tests/test_api_pytest.py::test_live_mode_is_locked_by_default",
+  "tests/test_api_pytest.py::test_ml_training_walk_forward_validation_and_controlled_promotion",
+  "tests/test_api_pytest.py::test_ml_validation_gate_rejects_failing_model_and_blocks_promotion",
+  "tests/test_api_pytest.py::test_multi_timeframe_market_intelligence",
+  "tests/test_api_pytest.py::test_order_execution_and_idempotency",
+  "tests/test_api_pytest.py::test_order_lifecycle_10_states_audit_events",
+  "tests/test_api_pytest.py::test_pending_order_auto_reconciles_before_new_trade_without_double_counting",
+  "tests/test_api_pytest.py::test_phase10_broker_dry_run_endpoint_and_auth_isolation",
+  "tests/test_api_pytest.py::test_phase6_signal_and_system_websockets",
+  "tests/test_api_pytest.py::test_phase6_strategies_endpoints_and_expanded_indicators",
+  "tests/test_api_pytest.py::test_phase7_random_forest_dataset_version_drift_check_and_manual_rollback",
+  "tests/test_api_pytest.py::test_phase8_performance_backtest_diagnostics_and_five_step_live_gate",
+  "tests/test_api_pytest.py::test_simulator_replay_lifecycle",
+  "tests/test_api_pytest.py::test_unknown_timeout_never_resubmits_and_blocks_new_orders_until_reconciled",
+  "tests/test_api_pytest.py::test_websocket_market_stream"
+]
