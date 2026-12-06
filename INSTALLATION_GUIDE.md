@@ -20,11 +20,16 @@
 
 เราได้จัดเตรียมสคริปต์ตรวจสอบระบบและติดตั้งอัตโนมัติรองรับทั้งระบบปฏิบัติการ Windows และ Linux/macOS:
 
-### สำหรับ Windows (`setup_system.bat`):
-เปิด Command Prompt (cmd) หรือ PowerShell ที่โฟลเดอร์หลักของโปรเจกต์ แล้วรันคำสั่ง:
+### สำหรับ Windows (`setup_system.bat` และ `run_backend.bat`):
+1. ติดตั้งและตรวจสอบความพร้อมของระบบ (ทำครั้งแรกหรือเมื่อต้องการตรวจสอบระบบ):
 ```cmd
 setup_system.bat
 ```
+2. เปิดใช้งานเซิร์ฟเวอร์ FastAPI Backend (คลิกขวา/ดับเบิลคลิกไฟล์ `run_backend.bat` หรือรันผ่าน cmd):
+```cmd
+run_backend.bat
+```
+*ไฟล์ `run_backend.bat` จะตรวจสอบ `venv` และ `.env` ให้อัตโนมัติ (หากขาดจะเรียก `setup_system.bat` ให้ทันที), ตรวจสอบพอร์ต `8000`, แสดง URL เชื่อมต่อ (Localhost / Swagger `/docs` / Android Emulator `10.0.2.2:8000`), และเปิดเซิร์ฟเวอร์ในโหมดพัฒนา `0.0.0.0:8000 --reload`*
 
 ### สำหรับ Linux / macOS (`setup_system.sh`):
 เปิด Terminal ที่โฟลเดอร์หลักของโปรเจกต์ แล้วรันคำสั่ง:
@@ -35,7 +40,7 @@ chmod +x setup_system.sh
 
 ### การทำงานของสคริปต์:
 1. **System Health Check**: ตรวจสอบว่าในเครื่องมี `python`, `pip`, `java`, `git`, `curl`, และ `sqlite3` หรือไม่
-2. **Missing Dependency Check**: หากพบว่าขาดเครื่องมือใด ระบบจะแจ้งเตือนคำแนะนำในการติดตั้ง
+2. **Missing Dependency Check**: หากพบว่าขาดเครื่องมือใด ระบบจะช่วยดาวน์โหลดติดตั้งอัตโนมัติ (ผ่าน `winget` บน Windows หรือ `apt-get`/`brew` บน Linux/macOS) หรือแจ้งคำแนะนำในการติดตั้ง
 3. **Python Virtual Environment**: สร้างโฟลเดอร์ `venv` อัตโนมัติและติดตั้งแพ็กเกจที่จำเป็นใน `backend/requirements.txt`
 4. **Verification Test Suites**: รันชุดทดสอบ Python Unit Tests ยืนยันความถูกต้องของระบบ Quantitative & AI Engines 100%
 
@@ -66,11 +71,15 @@ PYTHONPATH=backend python3 -m unittest backend/tests/test_engines_unittest.py -v
 ```
 
 ### ขั้นตอนที่ B: รัน Python FastAPI Server
-**บน Windows:**
+**บน Windows (แนะนำให้ใช้ `run_backend.bat` หรือรันคำสั่งตรง):**
+```cmd
+run_backend.bat
+```
+หรือรันด้วยตนเอง:
 ```cmd
 call venv\Scripts\activate.bat
 cd backend
-uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
 **บน Linux / macOS:**
@@ -79,7 +88,7 @@ source venv/bin/activate
 cd backend
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
-*เมื่อเซิร์ฟเวอร์รันสำเร็จ สามารถเปิดเบราว์เซอร์ตรวจสอบสถานะได้ที่: `http://localhost:8000/health`*
+*เมื่อเซิร์ฟเวอร์รันสำเร็จ สามารถเปิดเบราว์เซอร์ตรวจสอบสถานะได้ที่: `http://localhost:8000/health` และเอกสาร API ที่ `http://localhost:8000/docs`*
 
 ### ขั้นตอนที่ C: ติดตั้งและคอมไพล์ Android App (Kotlin / Compose)
 **บน Windows:**

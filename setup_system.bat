@@ -8,7 +8,11 @@ rem Inspects Windows for required tools (Python 3, pip, Java JDK, Git, Curl,
 rem SQLite3), attempts automatic download/install via winget when missing,
 rem sets up the Python virtual environment, installs backend requirements,
 rem and runs backend verification tests.
+rem Pass --no-pause when invoked from another script (e.g. run_backend.bat).
 rem ==============================================================================
+
+set "NO_PAUSE=0"
+if /i "%~1"=="--no-pause" set "NO_PAUSE=1"
 
 echo ======================================================================
 echo  IQ Trading AI - Windows System Setup and Dependency Inspector
@@ -236,11 +240,9 @@ echo ======================================================================
 echo  SUCCESS: IQ Trading AI Windows Setup and Verification Complete!
 echo ======================================================================
 echo To start the FastAPI backend server, run:
-echo   call venv\Scripts\activate.bat
-echo   cd backend
-echo   uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+echo   run_backend.bat
 echo.
-pause
+if "!NO_PAUSE!"=="0" pause
 exit /b 0
 
 :refresh_python_path
@@ -267,12 +269,12 @@ echo [ERROR] Python 3 is required to continue setup.
 echo If Python was just installed via winget, please close this terminal,
 echo open a new Command Prompt, and run setup_system.bat again.
 echo.
-pause
+if "!NO_PAUSE!"=="0" pause
 exit /b 1
 
 :end_error
 echo.
 echo [FAILED] Setup encountered an error. Please review the messages above.
 echo.
-pause
+if "!NO_PAUSE!"=="0" pause
 exit /b 1
