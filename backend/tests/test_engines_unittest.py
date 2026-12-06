@@ -1319,6 +1319,7 @@ class TestPurePythonEngines(unittest.TestCase):
                 amount=25.0,
                 expiry_seconds=30,
                 mode="SIMULATION",
+                idempotency_key="idem_test_30s_001",
             )
             self.assertEqual(req.expiry_seconds, 30)
         except ImportError:

@@ -70,6 +70,12 @@ def ensure_schema_migrations(target_engine) -> None:
             conn.execute(text("ALTER TABLE risk_policy ADD COLUMN max_drawdown FLOAT NOT NULL DEFAULT 350.0"))
 
 
+def create_engine_and_session(database_url: str):
+    eng = build_engine(database_url)
+    sess_local = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    return eng, sess_local
+
+
 def get_db():
     db = SessionLocal()
     try:
