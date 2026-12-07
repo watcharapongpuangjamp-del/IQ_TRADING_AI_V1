@@ -22,10 +22,14 @@ def test_order_targets_require_exact_broker_metadata_and_product_family() -> Non
     turbo = connector._resolve_targets("EUR/USD", 60)
     binary = connector._resolve_targets("EUR/USD", 600)
 
-    assert [item["active_id"] for item in turbo] == [10, 12]
+    assert [item["active_id"] for item in turbo] == [10]
     assert {item["option_type_id"] for item in turbo} == {3}
     assert [item["active_id"] for item in binary] == [11]
     assert {item["option_type_id"] for item in binary} == {1}
+    # Selecting EUR/USD must never silently switch to EUR/USD-OTC.
+    assert connector._resolve_targets("EUR/USD-OTC", 60) == [connector._init_snapshot["candidates"][2]]
+    assert connector._resolve_candle_active_ids("EUR/USD") == [10, 11]
+    assert connector._resolve_candle_active_ids("EUR/USD-OTC") == [12]
 
 
 def test_empty_broker_metadata_never_uses_hardcoded_active_id_fallbacks() -> None:
