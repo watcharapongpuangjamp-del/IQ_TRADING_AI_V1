@@ -976,29 +976,17 @@ class TestPurePythonEngines(unittest.TestCase):
                         )
                     elif mname == "binary-options.open-option":
                         self.sent_open_bodies.append(body)
-                        if int(body.get("active_id", 0)) == 1:
-                            await self._queue.put(
-                                json.dumps(
-                                    {
-                                        "name": "option-rejected",
-                                        "request_id": rid,
-                                        "status": 4101,
-                                        "msg": {"message": "Cannot purchase an option (the asset is not available at the moment)."},
-                                    }
-                                )
+                        self.practice_balance = round(self.practice_balance - float(body["price"]), 2)
+                        await self._queue.put(
+                            json.dumps(
+                                {
+                                    "name": "option-opened",
+                                    "request_id": rid,
+                                    "status": 2000,
+                                    "msg": {"id": 987654321, "value": 1.0865, "amount": body["price"]},
+                                }
                             )
-                        else:
-                            self.practice_balance = round(self.practice_balance - float(body["price"]), 2)
-                            await self._queue.put(
-                                json.dumps(
-                                    {
-                                        "name": "option-opened",
-                                        "request_id": rid,
-                                        "status": 2000,
-                                        "msg": {"id": 987654321, "value": 1.0865, "amount": body["price"]},
-                                    }
-                                )
-                            )
+                        )
                     elif mname == "binary-options.get-option":
                         self.practice_balance = 8750.5 + 42.5
                         await self._queue.put(
@@ -1038,7 +1026,8 @@ class TestPurePythonEngines(unittest.TestCase):
                 return 401, {"code": "invalid_code", "message": "Invalid 2FA code"}, {}
             return 404, {}, {}
 
-        fake_ws = _FakeIqWs(reject_primary_candles=True)
+        # Exact ticker matching: EUR/USD uses only its EURUSD market metadata.
+        fake_ws = _FakeIqWs(reject_primary_candles=False)
 
         async def fake_ws_factory(_url: str):
             return fake_ws
