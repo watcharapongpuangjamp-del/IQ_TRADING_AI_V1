@@ -810,7 +810,8 @@ class IQOptionBrokerConnector(BrokerConnector):
         base = normalize_iq_ticker(instrument)
         explicit_otc = base.endswith("-OTC")
         root = base[:-4] if explicit_otc else base
-        allowed_tickers = {f"{root}-OTC"} if explicit_otc else {root, f"{root}-OTC"}
+        # Never silently substitute an OTC market for a non-OTC request (or vice versa).
+        allowed_tickers = {base}
 
         snapshot = self._init_snapshot or {}
         candidates = snapshot.get("candidates") or []
@@ -844,7 +845,8 @@ class IQOptionBrokerConnector(BrokerConnector):
         base = normalize_iq_ticker(instrument)
         explicit_otc = base.endswith("-OTC")
         root = base[:-4] if explicit_otc else base
-        allowed_tickers = {f"{root}-OTC"} if explicit_otc else {root, f"{root}-OTC"}
+        # Candle history must match the exact requested instrument as well.
+        allowed_tickers = {base}
         snapshot = self._init_snapshot or {}
         candidates = snapshot.get("candidates") or []
         ordered: List[int] = []
@@ -984,9 +986,19 @@ class IQOptionBrokerConnector(BrokerConnector):
                 continue
             tried.add((aid, opt_pref, profit_percent))
 
-            eff_expiry = max(expiry_seconds, 360) if opt_pref == 1 else min(max(expiry_seconds, 60), 300)
+            if not 30 <= int(expiry_seconds) <= 3600:
+                raise ValueError("IQ Option expiry_seconds must be between 30 and 3600.")
             now_sec = self._server_now_sec()
-            expired, option_type_id = compute_iq_expiration_timestamp(now_sec, eff_expiry)
+            expired, option_type_id = compute_iq_expiration_timestamp(now_sec, int(expiry_seconds))
+            if option_type_id != opt_pref:
+                # Product metadata and the computed protocol product must agree.
+                # Never submit an order after silently changing the requested family.
+                last_err_detail = (
+                    f"Requested expiry {expiry_seconds}s resolves to option type {option_type_id}, "
+                    f"but broker market metadata selected option type {opt_pref}."
+                )
+                continue
+            actual_expiry_seconds = max(0, int(expired) - int(now_sec))
 
             resp = await self._send_message(
                 "binary-options.open-option",
@@ -1067,7 +1079,11 @@ class IQOptionBrokerConnector(BrokerConnector):
             entry_price=entry_price,
             exit_price=0.0,
             pnl=0.0,
-            message=f"IQ Option Practice order #{broker_id} open (expires at {expired}).",
+            message=(
+                f"IQ Option Practice order #{broker_id} open; requested expiry "
+                f"{int(expiry_seconds)}s, broker-aligned expiry {actual_expiry_seconds}s "
+                f"(server timestamp {expired})."
+            ),
             lifecycle_state="PENDING",
             settlement_outcome=None,
             broker_order_id=broker_id,
