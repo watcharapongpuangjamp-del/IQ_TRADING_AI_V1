@@ -1435,6 +1435,8 @@ class TestPurePythonEngines(unittest.TestCase):
             res = await conn.submit_order("EUR/USD-OTC", "1m", "CALL", 25.0, 30, "corr_blitz_30")
             self.assertEqual(res.status, "PENDING")
             self.assertEqual(res.broker_order_id, "555666")
+            self.assertIn("requested expiry 30s", res.message.lower())
+            self.assertIn("broker-aligned expiry", res.message.lower())
             self.assertGreaterEqual(len(fake_ws.open_attempts), 2)
             self.assertEqual(fake_ws.open_attempts[0]["profit_percent"], 85)
             self.assertEqual(fake_ws.open_attempts[-1]["profit_percent"], 80)
