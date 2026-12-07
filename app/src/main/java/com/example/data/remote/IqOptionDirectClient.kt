@@ -762,7 +762,11 @@ class IqOptionDirectClient(
         ((System.currentTimeMillis() + serverClockOffsetMs) / 1000L).coerceAtLeast(1L)
 
     fun resolvedActiveId(instrument: String): Int =
-        activeIdCache[instrument] ?: IqOptionProtocolCodec.PRIMARY_ACTIVE_IDS[instrument] ?: 1
+        activeIdCache[instrument]
+            ?: initSnapshot?.candidates?.firstOrNull {
+                it.isTradableNow && it.normalizedTicker == IqOptionProtocolCodec.normalizeTicker(instrument)
+            }?.activeId
+            ?: -1
 
     fun resolvedActiveLabel(instrument: String): String =
         activeLabelCache[instrument] ?: instrument
@@ -1165,7 +1169,15 @@ class IqOptionDirectClient(
         onCandle: (Candle) -> Unit,
         onDisconnected: (String) -> Unit
     ) {
-        val activeId = activeIdCache[instrument] ?: IqOptionProtocolCodec.PRIMARY_ACTIVE_IDS[instrument] ?: 1
+        val ticker = IqOptionProtocolCodec.normalizeTicker(instrument)
+        val activeId = initSnapshot?.candidates?.firstOrNull {
+            it.isTradableNow && it.normalizedTicker == ticker
+        }?.activeId
+        if (activeId == null) {
+            tickListener = null
+            onDisconnected("ไม่มี Active ID ที่ยืนยันจาก Broker สำหรับ $instrument")
+            return
+        }
         tickListener = { incomingActiveId, incomingSize, candle ->
             if (incomingActiveId == activeId && incomingSize == timeframeSec) {
                 onCandle(candle)
@@ -1233,11 +1245,18 @@ class IqOptionDirectClient(
                 refreshPracticeBalance()
                 return@runCatching preferredDigitalAck
             }
-            if (preferredDigitalAck != null &&
-                IqOptionProtocolCodec.isTerminalAccountOrStakeError(preferredDigitalAck.rejectedReason)
-            ) {
-                return@runCatching preferredDigitalAck
-            }
+            // Explicit Digital selection must not silently fall through to Binary/Turbo.
+            return@runCatching (preferredDigitalAck ?: IqOptionOrderAck(
+                brokerOrderId = "",
+                entryPrice = fallbackEntryPrice,
+                expiresAtSec = serverNowEpochSec() + expirySeconds,
+                optionTypeId = 8,
+                activeId = resolvedActiveId(instrument),
+                rejectedReason = "ไม่มี Digital instrument ที่ Broker ยืนยันสำหรับ $instrument และ Expiry ${expirySeconds}s"
+            )).copy(
+                rejectedReason = preferredDigitalAck?.rejectedReason
+                    ?: "ไม่มี Digital instrument ที่ Broker ยืนยันสำหรับ $instrument และ Expiry ${expirySeconds}s"
+            )
         }
 
         val spec = SUPPORTED_INSTRUMENTS.firstOrNull { it.symbol == instrument } ?: SUPPORTED_INSTRUMENTS.first()
@@ -1369,10 +1388,6 @@ class IqOptionDirectClient(
         )
         val underlyingArr = underlyingResp.optJSONObject("msg")?.optJSONArray("underlying") ?: return null
         val baseTicker = IqOptionProtocolCodec.normalizeTicker(instrument)
-        val explicitOtc = baseTicker.endsWith("-OTC")
-        val rootTicker = baseTicker.removeSuffix("-OTC")
-        val otcTicker = "$rootTicker-OTC"
-
         val candidateUnderlyings = mutableListOf<Pair<Int, String>>()
         for (i in 0 until underlyingArr.length()) {
             val item = underlyingArr.optJSONObject(i) ?: continue
