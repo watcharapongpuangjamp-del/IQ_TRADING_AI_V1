@@ -1105,6 +1105,7 @@ class TestPurePythonEngines(unittest.TestCase):
             self.assertEqual(order.lifecycle_state, "PENDING")
             self.assertEqual(order.broker_order_id, "987654321")
             self.assertEqual(fake_ws.sent_open_bodies[0]["user_balance_id"], 44444)
+            self.assertEqual(fake_ws.sent_open_bodies[0]["active_id"], 1)  # EUR/USD, never OTC Active ID 76
 
             settled = await connector.reconcile_order(order.order_id, correlation_id="corr_123")
             self.assertEqual(settled.status, "WON")
