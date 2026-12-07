@@ -808,8 +808,6 @@ class IQOptionBrokerConnector(BrokerConnector):
         """
         preferred_type = 3 if int(expiry_seconds) <= 300 else 1
         base = normalize_iq_ticker(instrument)
-        explicit_otc = base.endswith("-OTC")
-        root = base[:-4] if explicit_otc else base
         # Never silently substitute an OTC market for a non-OTC request (or vice versa).
         allowed_tickers = {base}
 
@@ -835,16 +833,13 @@ class IQOptionBrokerConnector(BrokerConnector):
             seen.add(key)
             resolved.append(dict(candidate))
 
-        # Prefer the explicitly requested OTC/non-OTC market, then permit the
-        # alternate ticker only when broker metadata independently marks it tradable.
-        resolved.sort(key=lambda item: (item.get("ticker") != base, int(item["active_id"])))
+        # All resolved candidates now represent the exact requested ticker.
+        resolved.sort(key=lambda item: int(item["active_id"]))
         return resolved
 
     def _resolve_candle_active_ids(self, instrument: str) -> List[int]:
         """Resolve candle sources from broker metadata without assuming option type."""
         base = normalize_iq_ticker(instrument)
-        explicit_otc = base.endswith("-OTC")
-        root = base[:-4] if explicit_otc else base
         # Candle history must match the exact requested instrument as well.
         allowed_tickers = {base}
         snapshot = self._init_snapshot or {}
