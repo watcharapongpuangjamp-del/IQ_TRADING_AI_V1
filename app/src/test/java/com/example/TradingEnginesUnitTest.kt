@@ -1865,6 +1865,8 @@ private class InMemoryTradingDao : com.example.data.local.TradingDao {
     val trades = mutableMapOf<String, com.example.data.local.LocalTradeCacheEntity>()
     private val summaries = mutableMapOf<String, com.example.data.local.LocalDailySummaryEntity>()
     private val candles = mutableListOf<com.example.data.local.CachedCandleEntity>()
+    private val orderLedger = mutableMapOf<String, com.example.data.local.LocalOrderLedgerEntity>()
+    private val mlCalibrations = mutableMapOf<String, com.example.data.local.LocalMlCalibrationEntity>()
 
     override fun observeCandles(instrument: String, timeframe: String) =
         kotlinx.coroutines.flow.flowOf(candles.filter { it.instrument == instrument && it.timeframe == timeframe })
@@ -1932,6 +1934,68 @@ private class InMemoryTradingDao : com.example.data.local.TradingDao {
 
     override suspend fun upsertDailySummary(summary: com.example.data.local.LocalDailySummaryEntity) {
         summaries[summary.summaryId] = summary
+    }
+
+    override suspend fun getDailySummariesOnce(userId: String) =
+        summaries.values.filter { it.userId == userId }.sortedByDescending { it.dateKey }
+
+    override suspend fun getAllTradesOnce(userId: String) =
+        trades.values.filter { it.userId == userId }.sortedByDescending { it.createdAtMillis }
+
+    override suspend fun getRecentCandlesOnce() = candles.sortedBy { it.timestampMillis }.take(1000)
+
+    override fun observeOrderLedger(userId: String) =
+        kotlinx.coroutines.flow.flowOf(orderLedger.values.filter { it.userId == userId }.sortedByDescending { it.createdAtMillis })
+
+    override suspend fun getOrderLedgerOnce(userId: String) =
+        orderLedger.values.filter { it.userId == userId }.sortedByDescending { it.createdAtMillis }
+
+    override suspend fun getOrderByIdempotencyKey(idempotencyKey: String) =
+        orderLedger.values.firstOrNull { it.idempotencyKey == idempotencyKey }
+
+    override suspend fun getOrderById(orderId: String) = orderLedger[orderId]
+
+    override suspend fun getUnresolvedOrderLedgerOnce(userId: String) =
+        orderLedger.values.filter {
+            it.userId == userId && it.lifecycleState in setOf("PENDING", "UNKNOWN", "SUBMITTED", "ACCEPTED")
+        }.sortedBy { it.createdAtMillis }
+
+    override suspend fun upsertOrderLedger(order: com.example.data.local.LocalOrderLedgerEntity) {
+        orderLedger[order.orderId] = order
+    }
+
+    override suspend fun updateOrderLedgerStatus(
+        orderId: String,
+        lifecycleState: String,
+        brokerOrderId: String?,
+        exitPrice: Double,
+        pnl: Double,
+        retryCount: Int,
+        lastError: String?,
+        updatedAtMillis: Long
+    ) {
+        val current = orderLedger[orderId] ?: return
+        orderLedger[orderId] = current.copy(
+            lifecycleState = lifecycleState,
+            brokerOrderId = brokerOrderId ?: current.brokerOrderId,
+            exitPrice = exitPrice,
+            pnl = pnl,
+            retryCount = retryCount,
+            lastError = lastError,
+            updatedAtMillis = updatedAtMillis
+        )
+    }
+
+    override fun observeMlCalibrationStates() =
+        kotlinx.coroutines.flow.flowOf(mlCalibrations.values.toList())
+
+    override suspend fun getMlCalibrationStatesOnce() =
+        mlCalibrations.values.toList()
+
+    override suspend fun getMlCalibrationStateOnce(modelId: String) = mlCalibrations[modelId]
+
+    override suspend fun upsertMlCalibrationState(state: com.example.data.local.LocalMlCalibrationEntity) {
+        mlCalibrations[state.modelId] = state
     }
 }
 

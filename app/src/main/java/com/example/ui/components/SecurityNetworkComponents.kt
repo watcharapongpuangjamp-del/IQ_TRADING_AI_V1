@@ -75,6 +75,7 @@ import com.example.model.BiometricCapabilityStatus
 import com.example.model.DeviceSecurityReport
 import com.example.model.InternetConnectionStatus
 import com.example.model.NetworkTransportType
+import com.example.model.PlayIntegrityVerdictStatus
 import com.example.model.PracticeConnectionMode
 import com.example.model.SavedCredentialSummary
 import com.example.model.SecurityRiskLevel
@@ -83,6 +84,7 @@ import com.example.model.UnlockedCredentialSecret
 import com.example.security.BiometricAuthHelper
 import com.example.security.rememberBiometricAuthenticator
 import com.example.ui.theme.LocalTradingColors
+import javax.crypto.Cipher
 
 @Composable
 fun CompactStatusStrip(
@@ -274,10 +276,47 @@ private fun DeviceAndNetworkDetailDialog(
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "• ${deviceSecurity.biometricSummaryTh}\n• Hardware Keystore AES-256: ${if (deviceSecurity.keystoreHardwareReady) "พร้อมใช้งาน" else "โหมดหน่วยความจำสำรอง"}",
+                    text = "• ${deviceSecurity.biometricSummaryTh}\n• Hardware Keystore AES-256: ${if (deviceSecurity.keystoreHardwareReady) "พร้อมใช้งาน" else "โหมดหน่วยความจำสำรอง"}\n• Biometric CryptoObject: ${if (deviceSecurity.cryptoObjectBound) "ผูกกุญแจฮาร์ดแวร์แล้ว" else "โหมด PIN/รหัสผ่าน"}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+
+                HorizontalDivider(color = tradingColors.cardBorder)
+
+                val piColor = when (deviceSecurity.playIntegrityStatus) {
+                    PlayIntegrityVerdictStatus.VERIFIED_PLAY -> tradingColors.bullish
+                    PlayIntegrityVerdictStatus.FAILED_INTEGRITY -> tradingColors.bearish
+                    else -> tradingColors.warning
+                }
+                Text(
+                    text = "Play Integrity & APK Anti-Tamper:",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "• ${deviceSecurity.playIntegrityStatus.labelTh}\n• ${deviceSecurity.playIntegrityDetail}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = piColor
+                )
+                val sigPreview = if (deviceSecurity.apkSignatureSha256.length > 26) {
+                    deviceSecurity.apkSignatureSha256.take(26) + "..."
+                } else {
+                    deviceSecurity.apkSignatureSha256.ifBlank { "ไม่พบลายเซ็น" }
+                }
+                Text(
+                    text = "• ลายเซ็น APK (SHA-256): $sigPreview\n• Anti-Tamper: ${if (deviceSecurity.isApkTampered) "ตรวจพบการแก้ไข/Hook" else "ไม่พบการดัดแปลง APK"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (deviceSecurity.isApkTampered) tradingColors.bearish else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (deviceSecurity.tamperIndicators.isNotEmpty()) {
+                    deviceSecurity.tamperIndicators.forEach { hit ->
+                        Text(
+                            text = "• $hit",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tradingColors.bearish
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
@@ -318,6 +357,13 @@ fun SecurityAndCredentialVaultSection(
     onUnlockCredential: (id: String) -> UnlockedCredentialSecret?,
     onDeleteCredential: (id: String) -> Unit,
     onFeedbackMessage: (String) -> Unit,
+    isHardwareBioBound: Boolean = deviceSecurity.cryptoObjectBound,
+    onPrepareHardwareEnrollCipher: () -> Cipher? = { null },
+    onCompleteHardwareEnroll: (Cipher) -> Boolean = { false },
+    onPrepareHardwareUnlockCipher: () -> Cipher? = { null },
+    onUnlockCredentialWithCipher: (id: String, unlockedCipher: Cipher?) -> UnlockedCredentialSecret? = { id, _ ->
+        onUnlockCredential(id)
+    },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -326,6 +372,9 @@ fun SecurityAndCredentialVaultSection(
 
     var showAddDialog by remember { mutableStateOf(false) }
     var revealedSecret by remember { mutableStateOf<UnlockedCredentialSecret?>(null) }
+    var cloudProjectInput by remember(vaultPrefs.playIntegrityCloudProjectNumber) {
+        mutableStateOf(vaultPrefs.playIntegrityCloudProjectNumber)
+    }
 
     if (showAddDialog) {
         AddCredentialDialog(
@@ -556,6 +605,113 @@ fun SecurityAndCredentialVaultSection(
                         onUpdateSecurityPrefs(vaultPrefs.copy(blockLiveOnRootedDevice = enabled))
                     }
                 )
+
+                SecurityToggleRow(
+                    title = "ถอดรหัส Vault ด้วย Hardware Biometric CryptoObject",
+                    subtitle = if (isHardwareBioBound) {
+                        "ผูกกุญแจ BiometricKey แล้ว — ต้องสแกนชีวมิติระดับ Hardware Strong เพื่อปลดล็อก DEK"
+                    } else {
+                        "กดปุ่มด้านล่างเพื่อผูกกุญแจฮาร์ดแวร์ Biometric กับ Android Keystore"
+                    },
+                    checked = vaultPrefs.requireHardwareCryptoBiometric,
+                    testTag = "toggle_hardware_crypto_bio",
+                    onCheckedChange = { enabled ->
+                        if (enabled && !isHardwareBioBound) {
+                            onFeedbackMessage("กรุณากด 'ผูกกุญแจ Biometric CryptoObject' ด้านล่างก่อนเปิดใช้งานโหมด Strict")
+                        } else {
+                            onUpdateSecurityPrefs(vaultPrefs.copy(requireHardwareCryptoBiometric = enabled))
+                        }
+                    }
+                )
+
+                if (deviceSecurity.biometricCapability.canAuthenticate) {
+                    OutlinedButton(
+                        onClick = {
+                            val cipher = onPrepareHardwareEnrollCipher()
+                            if (cipher == null) {
+                                onFeedbackMessage("อุปกรณ์นี้ยังไม่รองรับการสร้าง Hardware Biometric Cipher")
+                            } else {
+                                biometricAuth.authenticateWithCryptoObject(
+                                    title = "ผูกกุญแจ Hardware Biometric",
+                                    subtitle = "สแกนลายนิ้วมือหรือใบหน้าเพื่อสร้างกุญแจ CryptoObject AES-256",
+                                    cipher = cipher
+                                ) { granted, unlockedCipher, err ->
+                                    if (granted && unlockedCipher != null) {
+                                        val bound = onCompleteHardwareEnroll(unlockedCipher)
+                                        if (bound) {
+                                            onUpdateSecurityPrefs(
+                                                vaultPrefs.copy(requireHardwareCryptoBiometric = true)
+                                            )
+                                        }
+                                    } else if (!err.isNullOrBlank()) {
+                                        onFeedbackMessage(err)
+                                    }
+                                }
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("bind_hardware_bio_button")
+                    ) {
+                        Icon(Icons.Rounded.Fingerprint, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isHardwareBioBound) "รีเซ็ต/ผูกกุญแจ Biometric CryptoObject ใหม่"
+                            else "ผูกกุญแจ Hardware Biometric CryptoObject"
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = tradingColors.cardBorder)
+
+                val piColor = when (deviceSecurity.playIntegrityStatus) {
+                    PlayIntegrityVerdictStatus.VERIFIED_PLAY -> tradingColors.bullish
+                    PlayIntegrityVerdictStatus.FAILED_INTEGRITY -> tradingColors.bearish
+                    else -> tradingColors.cyan
+                }
+                Text(
+                    text = "Play Integrity: ${deviceSecurity.playIntegrityStatus.labelTh}",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = piColor,
+                    modifier = Modifier.testTag("play_integrity_status_text")
+                )
+                Text(
+                    text = deviceSecurity.playIntegrityDetail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = cloudProjectInput,
+                        onValueChange = { cloudProjectInput = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("GCP Project # (ไม่บังคับ)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("play_integrity_project_input")
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            onUpdateSecurityPrefs(
+                                vaultPrefs.copy(playIntegrityCloudProjectNumber = cloudProjectInput.trim())
+                            )
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("save_play_integrity_project_button")
+                    ) {
+                        Text("ตรวจ Integrity")
+                    }
+                }
             }
         }
 
@@ -662,25 +818,49 @@ fun SecurityAndCredentialVaultSection(
                                 ) {
                                     OutlinedButton(
                                         onClick = {
-                                            val requireBio = vaultPrefs.biometricAutofillEnabled &&
+                                            val strictHardware = vaultPrefs.requireHardwareCryptoBiometric &&
+                                                isHardwareBioBound &&
                                                 deviceSecurity.biometricCapability.canAuthenticate
-                                            if (requireBio) {
-                                                biometricAuth.authenticate(
-                                                    title = "ปลดล็อกข้อมูล '${item.label}'",
-                                                    subtitle = "ยืนยันด้วยลายนิ้วมือ, Face ID หรือ PIN อุปกรณ์"
-                                                ) { granted, err ->
-                                                    if (granted) {
-                                                        val unlocked = onUnlockCredential(item.id)
-                                                        if (unlocked != null) revealedSecret = unlocked
-                                                        else onFeedbackMessage("ไม่พบข้อมูลที่เข้ารหัสสำหรับบัญชีนี้")
-                                                    } else if (!err.isNullOrBlank()) {
-                                                        onFeedbackMessage(err)
+                                            if (strictHardware) {
+                                                val unlockCipher = onPrepareHardwareUnlockCipher()
+                                                if (unlockCipher == null) {
+                                                    onFeedbackMessage("กุญแจ Hardware Biometric ถูกรีเซ็ต กรุณาผูกกุญแจใหม่")
+                                                } else {
+                                                    biometricAuth.authenticateWithCryptoObject(
+                                                        title = "ถอดรหัส '${item.label}' (Hardware CryptoObject)",
+                                                        subtitle = "สแกนลายนิ้วมือหรือใบหน้าเพื่อปลดล็อกกุญแจ AES-256",
+                                                        cipher = unlockCipher
+                                                    ) { granted, readyCipher, err ->
+                                                        if (granted && readyCipher != null) {
+                                                            val unlocked = onUnlockCredentialWithCipher(item.id, readyCipher)
+                                                            if (unlocked != null) revealedSecret = unlocked
+                                                            else onFeedbackMessage("ไม่พบหรือถอดรหัสข้อมูลบัญชีนี้ไม่ได้")
+                                                        } else if (!err.isNullOrBlank()) {
+                                                            onFeedbackMessage(err)
+                                                        }
                                                     }
                                                 }
                                             } else {
-                                                val unlocked = onUnlockCredential(item.id)
-                                                if (unlocked != null) revealedSecret = unlocked
-                                                else onFeedbackMessage("ไม่พบข้อมูลที่เข้ารหัสสำหรับบัญชีนี้")
+                                                val requireBio = vaultPrefs.biometricAutofillEnabled &&
+                                                    deviceSecurity.biometricCapability.canAuthenticate
+                                                if (requireBio) {
+                                                    biometricAuth.authenticate(
+                                                        title = "ปลดล็อกข้อมูล '${item.label}'",
+                                                        subtitle = "ยืนยันด้วยลายนิ้วมือ, Face ID หรือ PIN อุปกรณ์"
+                                                    ) { granted, err ->
+                                                        if (granted) {
+                                                            val unlocked = onUnlockCredentialWithCipher(item.id, null)
+                                                            if (unlocked != null) revealedSecret = unlocked
+                                                            else onFeedbackMessage("ไม่พบข้อมูลที่เข้ารหัสสำหรับบัญชีนี้")
+                                                        } else if (!err.isNullOrBlank()) {
+                                                            onFeedbackMessage(err)
+                                                        }
+                                                    }
+                                                } else {
+                                                    val unlocked = onUnlockCredentialWithCipher(item.id, null)
+                                                    if (unlocked != null) revealedSecret = unlocked
+                                                    else onFeedbackMessage("ไม่พบข้อมูลที่เข้ารหัสสำหรับบัญชีนี้")
+                                                }
                                             }
                                         },
                                         shape = RoundedCornerShape(8.dp),

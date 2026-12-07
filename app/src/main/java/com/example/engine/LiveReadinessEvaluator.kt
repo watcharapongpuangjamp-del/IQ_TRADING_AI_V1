@@ -1,17 +1,20 @@
 package com.example.engine
 
+import com.example.model.AutoBacktestGateStatus
 import com.example.model.BackendHealthState
 import com.example.model.DataQualitySummary
 import com.example.model.DeviceSecurityReport
+import com.example.model.DriftStatus
 import com.example.model.ExecutionMode
 import com.example.model.IntegrationSettings
 import com.example.model.LiveReadinessGateItem
 import com.example.model.LiveReadinessReport
+import com.example.model.PlayIntegrityVerdictStatus
 import com.example.model.RiskPolicy
 
 /**
  * Evaluates the 5 mandatory Master Prompt gates before LIVE trading may be unlocked.
- * Defaults strictly to SIMULATION.
+ * Defaults strictly to SIMULATION and enforces fail-closed security & Walk-Forward gates.
  */
 object LiveReadinessEvaluator {
 
@@ -24,13 +27,18 @@ object LiveReadinessEvaluator {
         currentMode: ExecutionMode,
         ownerConfirmed: Boolean = false,
         deviceSecurity: DeviceSecurityReport? = null,
-        blockLiveOnRooted: Boolean = true
+        blockLiveOnRooted: Boolean = true,
+        autoBacktestGate: AutoBacktestGateStatus? = null,
+        standaloneDirectLiveVerified: Boolean = false,
+        mlDriftStatus: DriftStatus = DriftStatus.HEALTHY
     ): LiveReadinessReport {
         val hasLiveCapability = "LIVE_ORDERS" in backendHealth.supportedCapabilities
-        val brokerVerified = backendHealth.connected && backendHealth.liveAuthorized && hasLiveCapability
+        val brokerVerified = (backendHealth.connected && backendHealth.liveAuthorized && hasLiveCapability) ||
+            standaloneDirectLiveVerified
         val brokerDetail = when {
-            !backendHealth.connected -> "FastAPI backend / live broker connector ยังไม่เชื่อมต่อ (Simulation default)."
-            !backendHealth.liveAuthorized -> "Connector '${backendHealth.connectorName}' ยังไม่อนุญาต LIVE execution (ALLOW_LIVE_TRADING=false)."
+            standaloneDirectLiveVerified -> "Standalone Live Broker Adapter ได้รับการยืนยันแล้ว"
+            !backendHealth.connected -> "FastAPI backend / live broker connector ยังไม่เชื่อมต่อ (Simulation/Practice default)"
+            !backendHealth.liveAuthorized -> "Connector '${backendHealth.connectorName}' ยังไม่อนุญาต LIVE execution (ALLOW_LIVE_TRADING=false)"
             !hasLiveCapability -> "Connector ปัจจุบันไม่รองรับความสามารถ LIVE_ORDERS"
             else -> "Broker '${backendHealth.connectorName}' พร้อมและได้รับสิทธิ์ LIVE_ORDERS"
         }
@@ -48,28 +56,46 @@ object LiveReadinessEvaluator {
         }
 
         val rootBlocked = (deviceSecurity?.isRooted == true) && blockLiveOnRooted
+        val apkTampered = deviceSecurity?.isApkTampered == true
+        val playIntegrityFailed = deviceSecurity?.playIntegrityStatus == PlayIntegrityVerdictStatus.FAILED_INTEGRITY
         val isHttpsBackend = settings.backendBaseUrl.trim().startsWith("https://", ignoreCase = true)
-        val authValid = !rootBlocked &&
+        val backendUrlOrStandaloneOk = if (standaloneDirectLiveVerified) {
+            true
+        } else {
             settings.hasBackendToken &&
-            (isHttpsBackend || settings.backendBaseUrl.contains("10.0.2.2") || settings.backendBaseUrl.contains("localhost"))
+                (isHttpsBackend || settings.backendBaseUrl.contains("10.0.2.2") || settings.backendBaseUrl.contains("localhost"))
+        }
+        val authValid = !rootBlocked && !apkTampered && !playIntegrityFailed && backendUrlOrStandaloneOk
         val authDetail = when {
             rootBlocked -> "ตรวจพบสิทธิ์ Root บนอุปกรณ์ — ระบบความปลอดภัยบล็อกโหมด LIVE อัตโนมัติ"
-            !settings.hasBackendToken -> "ยังไม่ตั้งค่า Backend Bearer Token ใน Encrypted Vault"
-            !authValid -> "แนะนำใช้ HTTPS URL สำหรับการส่งคำสั่ง LIVE"
-            else -> "Keystore AES Token & ความปลอดภัยอุปกรณ์พร้อมใช้งาน"
+            apkTampered -> "ตรวจพบการแก้ไข APK หรือ Hook Framework — บล็อกโหมด LIVE อัตโนมัติ"
+            playIntegrityFailed -> "ไม่ผ่าน Google Play Integrity Verdict — บล็อกโหมด LIVE อัตโนมัติ"
+            !settings.hasBackendToken && !standaloneDirectLiveVerified ->
+                "ยังไม่ตั้งค่า Backend Bearer Token ใน Encrypted Vault"
+            !backendUrlOrStandaloneOk -> "แนะนำใช้ HTTPS URL สำหรับการส่งคำสั่ง LIVE"
+            else -> "Keystore AES & ความปลอดภัยอุปกรณ์ผ่านเกณฑ์ (${deviceSecurity?.playIntegrityStatus?.labelTh ?: "Local Verified"})"
         }
 
-        val execPassed = (unresolvedOrdersCount == 0) && dataQuality.valid
+        val backtestFailed = autoBacktestGate != null && !autoBacktestGate.passed
+        val driftBlocked = mlDriftStatus == DriftStatus.DRIFT_DETECTED
+        val execPassed = (unresolvedOrdersCount == 0) && dataQuality.valid && !backtestFailed && !driftBlocked
         val execDetail = when {
             unresolvedOrdersCount > 0 -> "มีออเดอร์ค้าง $unresolvedOrdersCount รายการ (PENDING/UNKNOWN) ต้อง Reconcile ก่อน"
             !dataQuality.valid -> "คุณภาพข้อมูลแท่งเทียนไม่ผ่าน: ${dataQuality.reason}"
-            else -> "ไม่มีออเดอร์ค้าง และข้อมูลตลาดผ่านเกณฑ์คุณภาพ"
+            backtestFailed -> autoBacktestGate!!.summaryReason
+            driftBlocked -> "ตรวจพบ Model Drift — ห้ามเปิด LIVE จนกว่าจะ Re-calibrate หรือเปลี่ยนโมเดล"
+            else -> buildString {
+                append("ไม่มีออเดอร์ค้าง และข้อมูลตลาดผ่านเกณฑ์คุณภาพ")
+                if (autoBacktestGate != null) {
+                    append(" • WF Backtest Passed (${autoBacktestGate.outOfSampleWinRatePct}%)")
+                }
+            }
         }
 
         val ownerDetail = if (ownerConfirmed) {
-            "เจ้าของบัญชีรับทราบความเสี่ยงและยืนยันเปิด LIVE แล้ว"
+            "เจ้าของบัญชีรับทราบความเสี่ยงและยืนยันตัวตน Biometric/PIN เปิด LIVE แล้ว"
         } else {
-            "ต้องกดยืนยัน 2 ขั้นตอนด้วยตนเองเมื่อเปิดใช้งานโหมด LIVE"
+            "ต้องกดยืนยัน Biometric + รับทราบความเสี่ยงด้วยตนเองเมื่อเปิดใช้งานโหมด LIVE"
         }
 
         val gates = listOf(
@@ -90,14 +116,14 @@ object LiveReadinessEvaluator {
             LiveReadinessGateItem(
                 gateId = "auth_and_vault_valid",
                 stepNumber = 3,
-                title = "3. Vault & API Auth Valid",
+                title = "3. Vault, Play Integrity & Auth Valid",
                 passed = authValid,
                 detail = authDetail
             ),
             LiveReadinessGateItem(
                 gateId = "execution_checks_passed",
                 stepNumber = 4,
-                title = "4. Execution & Reconciliation Clear",
+                title = "4. Walk-Forward, Drift & Reconcile Clear",
                 passed = execPassed,
                 detail = execDetail
             ),

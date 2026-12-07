@@ -10,6 +10,7 @@ import android.provider.Settings
 import androidx.biometric.BiometricManager
 import com.example.model.BiometricCapabilityStatus
 import com.example.model.DeviceSecurityReport
+import com.example.model.PlayIntegrityVerdictStatus
 import com.example.model.SecurityRiskLevel
 import java.io.File
 
@@ -18,21 +19,30 @@ import java.io.File
  * 1. Root Detection (su binaries, Magisk/SuperSU packages, test-keys, writable /system).
  * 2. Developer Options, USB Debugging (ADB), Wireless Debugging, and Debugger Detection.
  * 3. Biometric (Fingerprint / Face ID / Iris) and Device Screen-Lock PIN/Pattern/Password readiness.
+ * 4. APK signature SHA-256 anti-tamper check, Hardware CryptoObject binding & Play Integrity verdict.
  */
 class DeviceSecurityInspector(
     context: Context,
-    private val keystoreReadyCheck: () -> Boolean = { SecureCredentialVault(context).verifyKeystoreReady() }
+    private val keystoreReadyCheck: () -> Boolean = { SecureCredentialVault(context).verifyKeystoreReady() },
+    private val cryptoBoundCheck: () -> Boolean = { SecureCredentialVault(context).isHardwareCryptoBiometricBound() }
 ) {
 
     private val appContext = context.applicationContext
 
-    fun inspect(): DeviceSecurityReport {
+    fun inspect(
+        playIntegrityStatus: PlayIntegrityVerdictStatus = PlayIntegrityVerdictStatus.NOT_CHECKED,
+        playIntegrityDetail: String = "ยังไม่ได้เรียก Play Integrity API"
+    ): DeviceSecurityReport {
         val rootSignals = collectRootSignals()
         val devSignals = collectDeveloperSignals()
         val isEmulator = detectEmulator()
         val hasDeviceLock = isDeviceLockScreenConfigured()
         val biometricCap = inspectBiometricCapability(hasDeviceLock)
         val keystoreOk = runCatching { keystoreReadyCheck() }.getOrDefault(false)
+        val cryptoBound = runCatching { cryptoBoundCheck() }.getOrDefault(false)
+        val pkgIntegrity = runCatching {
+            PlayIntegrityVerifier.inspectLocalPackageIntegrity(appContext)
+        }.getOrNull()
 
         return evaluateSignals(
             rootIndicators = rootSignals.indicators,
@@ -44,7 +54,13 @@ class DeviceSecurityInspector(
             isEmulator = isEmulator,
             biometricCapability = biometricCap,
             hasDeviceScreenLock = hasDeviceLock,
-            keystoreHardwareReady = keystoreOk
+            keystoreHardwareReady = keystoreOk,
+            apkSignatureSha256 = pkgIntegrity?.apkSignatureSha256.orEmpty(),
+            isApkTampered = pkgIntegrity?.isApkTampered == true,
+            tamperIndicators = pkgIntegrity?.tamperIndicators.orEmpty(),
+            playIntegrityStatus = playIntegrityStatus,
+            playIntegrityDetail = playIntegrityDetail,
+            cryptoObjectBound = cryptoBound
         )
     }
 
@@ -239,19 +255,32 @@ class DeviceSecurityInspector(
             isEmulator: Boolean,
             biometricCapability: BiometricCapabilityStatus,
             hasDeviceScreenLock: Boolean,
-            keystoreHardwareReady: Boolean
+            keystoreHardwareReady: Boolean,
+            apkSignatureSha256: String = "",
+            isApkTampered: Boolean = false,
+            tamperIndicators: List<String> = emptyList(),
+            playIntegrityStatus: PlayIntegrityVerdictStatus = PlayIntegrityVerdictStatus.NOT_CHECKED,
+            playIntegrityDetail: String = "ยังไม่ได้เรียก Play Integrity API",
+            cryptoObjectBound: Boolean = false
         ): DeviceSecurityReport {
             val isRooted = rootIndicators.isNotEmpty()
+            val integrityFailed = isApkTampered || playIntegrityStatus == PlayIntegrityVerdictStatus.FAILED_INTEGRITY
             val anyDevSignal = isDeveloperModeEnabled || isAdbEnabled || isWirelessAdbEnabled || isDebuggerAttached
             val riskLevel = when {
-                isRooted -> SecurityRiskLevel.HIGH_RISK
+                isRooted || integrityFailed -> SecurityRiskLevel.HIGH_RISK
                 anyDevSignal -> SecurityRiskLevel.ADVISORY
                 else -> SecurityRiskLevel.SECURE
             }
 
             val summary = when (riskLevel) {
-                SecurityRiskLevel.HIGH_RISK ->
-                    "ตรวจพบความเสี่ยงระดับสูง: อุปกรณ์มีสิทธิ์ Root (${rootIndicators.firstOrNull().orEmpty()}) — บล็อกโหมด LIVE อัตโนมัติ"
+                SecurityRiskLevel.HIGH_RISK -> when {
+                    isRooted ->
+                        "ตรวจพบความเสี่ยงระดับสูง: อุปกรณ์มีสิทธิ์ Root (${rootIndicators.firstOrNull().orEmpty()}) — บล็อกโหมด LIVE อัตโนมัติ"
+                    isApkTampered ->
+                        "ตรวจพบการดัดแปลง APK/Hook (${tamperIndicators.firstOrNull().orEmpty()}) — บล็อกโหมด LIVE อัตโนมัติ"
+                    else ->
+                        "ไม่ผ่าน Play Integrity Check — บล็อกโหมด LIVE อัตโนมัติ"
+                }
                 SecurityRiskLevel.ADVISORY ->
                     "แจ้งเตือน: ${developerIndicators.joinToString(" • ").ifBlank { "เปิดโหมดนักพัฒนา / USB Debugging" }}"
                 SecurityRiskLevel.SECURE ->
@@ -273,7 +302,13 @@ class DeviceSecurityInspector(
                 keystoreHardwareReady = keystoreHardwareReady,
                 securityRiskLevel = riskLevel,
                 summaryMessage = summary,
-                checkedAtMillis = System.currentTimeMillis()
+                checkedAtMillis = System.currentTimeMillis(),
+                apkSignatureSha256 = apkSignatureSha256,
+                isApkTampered = isApkTampered,
+                tamperIndicators = tamperIndicators,
+                playIntegrityStatus = playIntegrityStatus,
+                playIntegrityDetail = playIntegrityDetail,
+                cryptoObjectBound = cryptoObjectBound
             )
         }
     }

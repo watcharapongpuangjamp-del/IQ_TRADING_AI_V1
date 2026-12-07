@@ -24,14 +24,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -43,16 +46,19 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,6 +70,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.model.BackendHealthState
+import com.example.model.BackupImportStrategy
+import com.example.model.BackupRestorePreview
 import com.example.model.BrokerDryRunReport
 import com.example.model.DeviceSecurityReport
 import com.example.model.ExecutionMode
@@ -82,9 +90,11 @@ import com.example.model.UserProfile
 import com.example.ui.components.DiagnosticsLiveGatePanel
 import com.example.ui.components.SecurityAndCredentialVaultSection
 import com.example.ui.theme.LocalTradingColors
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import javax.crypto.Cipher
 
 @Composable
 fun SettingsDocsScreen(
@@ -144,10 +154,27 @@ fun SettingsDocsScreen(
     onUnlockVaultCredential: (String) -> UnlockedCredentialSecret? = { null },
     onDeleteVaultCredential: (String) -> Unit = {},
     onSecurityFeedback: (String) -> Unit = {},
+    isHardwareBioBound: Boolean = deviceSecurity.cryptoObjectBound,
+    onPrepareHardwareEnrollCipher: () -> Cipher? = { null },
+    onCompleteHardwareEnroll: (Cipher) -> Boolean = { false },
+    onPrepareHardwareUnlockCipher: () -> Cipher? = { null },
+    onUnlockVaultCredentialWithCipher: (String, Cipher?) -> UnlockedCredentialSecret? = { id, _ ->
+        onUnlockVaultCredential(id)
+    },
+    onExportEncryptedBackup: suspend (passphrase: String) -> Result<ByteArray> = {
+        Result.failure(UnsupportedOperationException("ยังไม่ได้เชื่อมต่อ Backup Engine"))
+    },
+    onPreviewEncryptedBackup: (bytes: ByteArray, passphrase: String) -> Result<BackupRestorePreview> = { _, _ ->
+        Result.failure(UnsupportedOperationException("ยังไม่ได้เชื่อมต่อ Backup Engine"))
+    },
+    onRestoreEncryptedBackup: suspend (bytes: ByteArray, passphrase: String, strategy: BackupImportStrategy) -> Result<Int> = { _, _, _ ->
+        Result.failure(UnsupportedOperationException("ยังไม่ได้เชื่อมต่อ Backup Engine"))
+    },
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val currentMode = ExecutionMode.safeValueOf(userProfile?.executionMode)
     var selectedTab by remember { mutableIntStateOf(0) }
     var traderNameInput by remember(userProfile?.displayName) {
@@ -186,6 +213,55 @@ fun SettingsDocsScreen(
     var practicePasswordVisible by remember { mutableStateOf(false) }
     var practiceModeInput by remember(practiceSession.connectionMode) { mutableStateOf(practiceSession.connectionMode) }
     var practiceRememberInput by remember(practiceSession.rememberSession) { mutableStateOf(practiceSession.rememberSession) }
+
+    // Encrypted Local Backup (.iqbackup) SAF & Passphrase States
+    var showExportPassDialog by remember { mutableStateOf(false) }
+    var exportPassInput by remember { mutableStateOf("") }
+    var exportPassConfirm by remember { mutableStateOf("") }
+    var pendingExportBytes by remember { mutableStateOf<ByteArray?>(null) }
+
+    var pendingImportBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var showImportPassDialog by remember { mutableStateOf(false) }
+    var importPassInput by remember { mutableStateOf("") }
+    var restorePreview by remember { mutableStateOf<BackupRestorePreview?>(null) }
+    var selectedImportStrategy by remember { mutableStateOf(BackupImportStrategy.MERGE_KEEP_EXISTING) }
+    var isBackupBusy by remember { mutableStateOf(false) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val bytesToSave = pendingExportBytes
+        pendingExportBytes = null
+        if (uri != null && bytesToSave != null) {
+            runCatching {
+                val os = context.contentResolver.openOutputStream(uri)
+                    ?: error("ไม่สามารถเปิดไฟล์ปลายทางสำหรับสำรองข้อมูลได้")
+                os.use { it.write(bytesToSave) }
+            }.onSuccess {
+                onSecurityFeedback("ส่งออกไฟล์สำรองเข้ารหัส (.iqbackup) สำเร็จแล้ว")
+            }.onFailure { err ->
+                onSecurityFeedback("ส่งออกไฟล์สำรองไม่สำเร็จ: ${err.localizedMessage}")
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: error("ไม่สามารถอ่านไฟล์สำรองที่เลือกได้")
+                input.use { it.readBytes() }
+            }.onSuccess { bytes ->
+                pendingImportBytes = bytes
+                importPassInput = ""
+                showImportPassDialog = true
+            }.onFailure { err ->
+                onSecurityFeedback("เปิดไฟล์สำรองไม่สำเร็จ: ${err.localizedMessage}")
+            }
+        }
+    }
 
     LaunchedEffect(settings) {
         if (backendUrl.isEmpty() && settings.backendBaseUrl.isNotEmpty()) backendUrl = settings.backendBaseUrl
@@ -232,7 +308,9 @@ fun SettingsDocsScreen(
                         onSwitchMode = onSwitchMode,
                         dryRunReport = dryRunReport,
                         isDryRunBusy = isDryRunBusy,
-                        onRunBrokerDryRun = onRunBrokerDryRun
+                        onRunBrokerDryRun = onRunBrokerDryRun,
+                        biometricCapability = deviceSecurity.biometricCapability,
+                        onAuthFeedback = onSecurityFeedback
                     )
                 }
             } else {
@@ -476,7 +554,12 @@ fun SettingsDocsScreen(
                 onSaveCredential = onSaveVaultCredential,
                 onUnlockCredential = onUnlockVaultCredential,
                 onDeleteCredential = onDeleteVaultCredential,
-                onFeedbackMessage = onSecurityFeedback
+                onFeedbackMessage = onSecurityFeedback,
+                isHardwareBioBound = isHardwareBioBound,
+                onPrepareHardwareEnrollCipher = onPrepareHardwareEnrollCipher,
+                onCompleteHardwareEnroll = onCompleteHardwareEnroll,
+                onPrepareHardwareUnlockCipher = onPrepareHardwareUnlockCipher,
+                onUnlockCredentialWithCipher = onUnlockVaultCredentialWithCipher
             )
         }
 
@@ -783,6 +866,91 @@ fun SettingsDocsScreen(
             }
         }
 
+        // 3.5 Encrypted Offline Backup & Restore (.iqbackup via SAF, Zero Storage Permission)
+        item {
+            Surface(
+                color = tradingColors.surfaceElevated,
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, tradingColors.bullish.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("encrypted_backup_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.Backup, contentDescription = null, tint = tradingColors.bullish)
+                        Column {
+                            Text(
+                                text = "สำรอง & กู้คืนข้อมูลเข้ารหัส (.iqbackup)",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "PBKDF2-HMAC-SHA256 + AES-256-GCM + GZIP • ไม่รวมรหัสผ่าน/Keystore Secrets",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tradingColors.cyan
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "ใช้ไฟล์สำรองเพื่อย้ายหรือเก็บประวัติเทรด กลยุทธ์ Risk Policy ผล ML Calibration และ Order Ledger บนเครื่องอย่างปลอดภัยโดยไม่ขอสิทธิ์ Storage เต็มเครื่อง",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                exportPassInput = ""
+                                exportPassConfirm = ""
+                                showExportPassDialog = true
+                            },
+                            enabled = !isBackupBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = tradingColors.bullish,
+                                contentColor = tradingColors.surfaceCanvas
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("export_iqbackup_button")
+                        ) {
+                            Icon(Icons.Rounded.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.size(4.dp))
+                            Text("ส่งออก .iqbackup", fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                importBackupLauncher.launch(arrayOf("*/*"))
+                            },
+                            enabled = !isBackupBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("import_iqbackup_button")
+                        ) {
+                            Icon(Icons.Rounded.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.size(4.dp))
+                            Text("กู้คืน .iqbackup", fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+
         // 4. Comprehensive In-App Documentation Center
         item {
             Surface(
@@ -832,6 +1000,203 @@ fun SettingsDocsScreen(
         }
             }
         }
+    }
+
+    if (showExportPassDialog) {
+        val passValid = exportPassInput.trim().length >= 6 && exportPassInput == exportPassConfirm
+        AlertDialog(
+            onDismissRequest = { showExportPassDialog = false },
+            containerColor = tradingColors.surfaceElevated,
+            title = { Text("ตั้งรหัสผ่านเข้ารหัสไฟล์ .iqbackup") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "รหัสผ่านนี้ใช้เข้ารหัส AES-256-GCM ไฟล์สำรอง กรุณาจดจำไว้สำหรับกู้คืน (อย่างน้อย 6 ตัวอักษร)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = exportPassInput,
+                        onValueChange = { exportPassInput = it },
+                        label = { Text("รหัสผ่านไฟล์สำรอง") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("export_backup_pass_input")
+                    )
+                    OutlinedTextField(
+                        value = exportPassConfirm,
+                        onValueChange = { exportPassConfirm = it },
+                        label = { Text("ยืนยันรหัสผ่านอีกครั้ง") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("export_backup_pass_confirm")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val pass = exportPassInput
+                        showExportPassDialog = false
+                        isBackupBusy = true
+                        coroutineScope.launch {
+                            val res = onExportEncryptedBackup(pass)
+                            isBackupBusy = false
+                            res.onSuccess { bytes ->
+                                pendingExportBytes = bytes
+                                val dateTag = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                exportBackupLauncher.launch("iq_trading_backup_$dateTag.iqbackup")
+                            }.onFailure { err ->
+                                onSecurityFeedback("สร้างไฟล์สำรองไม่สำเร็จ: ${err.localizedMessage}")
+                            }
+                        }
+                    },
+                    enabled = passValid && !isBackupBusy,
+                    modifier = Modifier.testTag("confirm_export_backup_button")
+                ) {
+                    Text("เลือกตำแหน่งบันทึก")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExportPassDialog = false }) {
+                    Text("ยกเลิก")
+                }
+            }
+        )
+    }
+
+    if (showImportPassDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showImportPassDialog = false
+                pendingImportBytes = null
+            },
+            containerColor = tradingColors.surfaceElevated,
+            title = { Text("ถอดรหัสไฟล์สำรอง .iqbackup") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "กรอกรหัสผ่านที่ใช้เข้ารหัสไฟล์สำรอง เพื่อตรวจสอบความสมบูรณ์และดูรายละเอียดก่อนนำเข้า",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = importPassInput,
+                        onValueChange = { importPassInput = it },
+                        label = { Text("รหัสผ่านถอดรหัส") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("import_backup_pass_input")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val bytes = pendingImportBytes ?: return@Button
+                        val pass = importPassInput
+                        showImportPassDialog = false
+                        onPreviewEncryptedBackup(bytes, pass)
+                            .onSuccess { preview ->
+                                restorePreview = preview
+                            }
+                            .onFailure { err ->
+                                pendingImportBytes = null
+                                onSecurityFeedback(err.localizedMessage ?: "ถอดรหัสไฟล์สำรองไม่สำเร็จ")
+                            }
+                    },
+                    enabled = importPassInput.isNotBlank(),
+                    modifier = Modifier.testTag("preview_import_backup_button")
+                ) {
+                    Text("ตรวจสอบไฟล์")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showImportPassDialog = false
+                        pendingImportBytes = null
+                    }
+                ) {
+                    Text("ยกเลิก")
+                }
+            }
+        )
+    }
+
+    val activePreview = restorePreview
+    if (activePreview != null) {
+        AlertDialog(
+            onDismissRequest = {
+                restorePreview = null
+                pendingImportBytes = null
+            },
+            containerColor = tradingColors.surfaceElevated,
+            title = { Text("ยืนยันกู้คืนข้อมูล SQLite") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = activePreview.summaryMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tradingColors.bullish,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "ปลอดภัย: ไฟล์สำรองไม่มีรหัสผ่านหรือ Token และจะล็อกโหมดเทรดเริ่มต้นที่ SIMULATION เสมอ",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tradingColors.cyan
+                    )
+                    BackupImportStrategy.entries.forEach { st ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { selectedImportStrategy = st }
+                        ) {
+                            RadioButton(
+                                selected = selectedImportStrategy == st,
+                                onClick = { selectedImportStrategy = st }
+                            )
+                            Text(
+                                text = st.labelTh,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val bytes = pendingImportBytes ?: return@Button
+                        val pass = importPassInput
+                        val strat = selectedImportStrategy
+                        restorePreview = null
+                        pendingImportBytes = null
+                        isBackupBusy = true
+                        coroutineScope.launch {
+                            onRestoreEncryptedBackup(bytes, pass, strat)
+                            isBackupBusy = false
+                        }
+                    },
+                    enabled = !isBackupBusy,
+                    modifier = Modifier.testTag("confirm_restore_backup_button")
+                ) {
+                    Text("นำเข้าข้อมูลทันที")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        restorePreview = null
+                        pendingImportBytes = null
+                    }
+                ) {
+                    Text("ยกเลิก")
+                }
+            }
+        )
     }
 }
 

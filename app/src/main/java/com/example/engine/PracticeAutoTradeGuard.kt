@@ -1,10 +1,12 @@
 package com.example.engine
 
 import com.example.model.AlignmentState
+import com.example.model.AutoBacktestGateStatus
 import com.example.model.AutoTradeGuardState
 import com.example.model.AutoTradeGuardStatus
 import com.example.model.DailyPnLSummary
 import com.example.model.DataQualitySummary
+import com.example.model.DriftStatus
 import com.example.model.ExecutionMode
 import com.example.model.MarketRegime
 import com.example.model.MultiTimeframeReport
@@ -55,7 +57,9 @@ object PracticeAutoTradeGuard {
         minProbabilityFloor: Double = DEFAULT_MIN_PROBABILITY_FLOOR,
         maxConcurrentAutoTrades: Int = DEFAULT_MAX_CONCURRENT_AUTO_TRADES,
         minOrderSpacingMillis: Long = DEFAULT_ORDER_SPACING_MS,
-        observedPeakDrawdown: Double = 0.0
+        observedPeakDrawdown: Double = 0.0,
+        mlDriftStatus: DriftStatus = DriftStatus.HEALTHY,
+        backtestGateStatus: AutoBacktestGateStatus? = null
     ): AutoTradeGuardDecision {
         val strategyName = selectedModule?.name ?: strategy.name
         val baseStake = strategy.tradeAmount.coerceIn(1.0, riskPolicy.maxTradeAmount.coerceAtLeast(1.0))
@@ -163,6 +167,22 @@ object PracticeAutoTradeGuard {
                 false,
                 AutoTradeGuardStatus.WAIT_SIGNAL,
                 "คุณภาพข้อมูลยังไม่ผ่านเกณฑ์: ${dataQuality.reason}"
+            )
+        }
+
+        if (mlDriftStatus == DriftStatus.DRIFT_DETECTED) {
+            return buildDecision(
+                false,
+                AutoTradeGuardStatus.RISK_BLOCKED,
+                "ตรวจพบ Model Drift — กรุณาคาลิเบรตหรือสลับโมเดล ML ก่อนรัน Auto-Trade"
+            )
+        }
+
+        if (backtestGateStatus != null && !backtestGateStatus.passed) {
+            return buildDecision(
+                false,
+                AutoTradeGuardStatus.WAIT_SIGNAL,
+                backtestGateStatus.summaryReason
             )
         }
 

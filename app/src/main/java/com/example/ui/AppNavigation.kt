@@ -141,7 +141,8 @@ fun AppNavigation(localUserId: String = "local_trader") {
                     userDisplayName = "Local Trader",
                     userEmail = null,
                     networkMonitor = NetworkConnectivityMonitor(app),
-                    securityInspector = DeviceSecurityInspector(app)
+                    securityInspector = DeviceSecurityInspector(app),
+                    appContext = app
                 )
             }
         }
@@ -258,6 +259,9 @@ private fun LocalTradingShell(
     val deviceSecurity by viewModel.deviceSecurityReport.collectAsStateWithLifecycle()
     val vaultSecurityPrefs by viewModel.vaultSecurityPrefs.collectAsStateWithLifecycle()
     val savedCredentials by viewModel.savedCredentials.collectAsStateWithLifecycle()
+    val mlCalibrations by viewModel.mlCalibrations.collectAsStateWithLifecycle()
+    val orderLedger by viewModel.orderLedger.collectAsStateWithLifecycle()
+    val autoBacktestGate by viewModel.autoBacktestGate.collectAsStateWithLifecycle()
 
     val userProfile = (profileState as? LocalUiState.Success)?.data
     val strategies = (strategiesState as? LocalUiState.Success)?.data.orEmpty()
@@ -437,7 +441,10 @@ private fun LocalTradingShell(
                                 onRunBacktest = viewModel::runWalkForwardBacktest,
                                 selectableMlModels = selectableMlModels,
                                 selectedMlModelId = selectedMlModelId,
-                                onSelectMlModel = viewModel::selectActiveMlModel
+                                onSelectMlModel = viewModel::selectActiveMlModel,
+                                mlCalibrations = mlCalibrations,
+                                onCalibrateLocalMl = { viewModel.calibrateOnDeviceMlModels(true) },
+                                autoBacktestGate = autoBacktestGate
                             )
                         }
                         composable(NavRoutes.PNL) {
@@ -456,6 +463,7 @@ private fun LocalTradingShell(
                                 onReconcileOrders = viewModel::reconcileBackendOrders,
                                 onSelectBackendOrder = viewModel::loadOrderLifecycleEvents,
                                 onClearOrderEvents = viewModel::clearSelectedOrderEvents,
+                                orderLedger = orderLedger,
                                 onExportFeedback = viewModel::notifyMessage
                             )
                         }
@@ -495,9 +503,17 @@ private fun LocalTradingShell(
                                 onSaveVaultCredential = { label, user, pass, mode ->
                                     viewModel.saveVaultCredential(label, user, pass, mode)
                                 },
-                                onUnlockVaultCredential = viewModel::unlockVaultCredential,
+                                onUnlockVaultCredential = { id -> viewModel.unlockVaultCredential(id) },
                                 onDeleteVaultCredential = viewModel::deleteVaultCredential,
-                                onSecurityFeedback = viewModel::notifyMessage
+                                onSecurityFeedback = viewModel::notifyMessage,
+                                isHardwareBioBound = viewModel.isHardwareCryptoBiometricBound(),
+                                onPrepareHardwareEnrollCipher = viewModel::prepareHardwareBioEnrollCipher,
+                                onCompleteHardwareEnroll = viewModel::completeHardwareBioEnrollment,
+                                onPrepareHardwareUnlockCipher = viewModel::prepareHardwareBioUnlockCipher,
+                                onUnlockVaultCredentialWithCipher = viewModel::unlockVaultCredential,
+                                onExportEncryptedBackup = viewModel::exportEncryptedBackup,
+                                onPreviewEncryptedBackup = viewModel::previewEncryptedBackup,
+                                onRestoreEncryptedBackup = viewModel::restoreEncryptedBackup
                             )
                         }
                     }

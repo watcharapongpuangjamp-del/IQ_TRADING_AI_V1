@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.engine.LocalMlModelEngine
 import com.example.model.DriftStatus
+import com.example.model.LocalMlCalibrationState
 import com.example.model.MlModelOrigin
 import com.example.model.MlModelSummary
 import com.example.model.SelectableMlModel
@@ -64,6 +65,8 @@ fun MlGovernancePanel(
     selectableMlModels: List<SelectableMlModel> = LocalMlModelEngine.BUILTIN_MODELS,
     selectedMlModelId: String = LocalMlModelEngine.MODEL_XGB_ENSEMBLE,
     onSelectMlModel: (String) -> Unit = {},
+    mlCalibrations: List<LocalMlCalibrationState> = emptyList(),
+    onCalibrateLocalMl: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -120,12 +123,35 @@ fun MlGovernancePanel(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = model.displayName,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isSelected) tradingColors.bullish else MaterialTheme.colorScheme.onSurface
-                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = model.displayName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isSelected) tradingColors.bullish else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        val badgeCol = when {
+                                            model.statusLabel.contains("DRIFT", ignoreCase = true) -> tradingColors.bearish
+                                            model.statusLabel.contains("WARN", ignoreCase = true) -> tradingColors.warning
+                                            model.statusLabel.startsWith("CAL") || model.statusLabel == "ACTIVE" -> tradingColors.bullish
+                                            else -> tradingColors.cyan
+                                        }
+                                        Surface(
+                                            color = badgeCol.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(6.dp)
+                                        ) {
+                                            Text(
+                                                text = model.statusLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = badgeCol,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
                                     Text(
                                         text = "${model.origin.label} • Acc ${(model.accuracy * 100).toInt()}% • Brier ${String.format("%.3f", model.brierScore)}",
                                         style = MaterialTheme.typography.labelSmall,
@@ -152,6 +178,119 @@ fun MlGovernancePanel(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 0.5 On-Device Chronological Platt Calibration & Drift Card
+        val localCalState = mlCalibrations.firstOrNull { it.modelId == selectedMlModelId }
+            ?: mlCalibrations.firstOrNull()
+        val calDriftStatus = localCalState?.driftStatus ?: DriftStatus.HEALTHY
+        val calDriftColor = when (calDriftStatus) {
+            DriftStatus.HEALTHY -> tradingColors.bullish
+            DriftStatus.WARNING -> tradingColors.warning
+            DriftStatus.DRIFT_DETECTED -> tradingColors.bearish
+        }
+        Surface(
+            color = tradingColors.surfaceElevated,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(1.dp, calDriftColor.copy(alpha = 0.45f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("on_device_ml_calibration_card")
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "On-Device ML Calibration (Room SQLite)",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Platt Scaling & Bounded Weights • 70/30 Chronological Split",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Surface(
+                        color = calDriftColor.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.testTag("on_device_ml_drift_badge")
+                    ) {
+                        Text(
+                            text = calDriftStatus.name,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = calDriftColor,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                if (localCalState != null) {
+                    Text(
+                        text = "Samples: ${localCalState.sampleCount} ไม้ • Platt (${String.format("%.2f", localCalState.plattSlope)}, ${String.format("%+.2f", localCalState.plattIntercept)})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tradingColors.cyan
+                    )
+                    Text(
+                        text = "OOS Acc ${(localCalState.outOfSampleAccuracy * 100).toInt()}% • Brier ${String.format("%.4f", localCalState.brierScore)} • ECE ${String.format("%.4f", localCalState.expectedCalibrationError)} • Live Win ${(localCalState.liveWinRate * 100).toInt()}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (localCalState.featureWeights.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            localCalState.featureWeights.forEach { (k, w) ->
+                                Surface(
+                                    color = tradingColors.surfaceCanvas,
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = BorderStroke(1.dp, tradingColors.cardBorder)
+                                ) {
+                                    Text(
+                                        text = "$k: ${String.format("%.2f", w)}x",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = localCalState.driftNotes,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (calDriftStatus == DriftStatus.HEALTHY) MaterialTheme.colorScheme.onSurfaceVariant else calDriftColor
+                    )
+                } else {
+                    Text(
+                        text = "ยังไม่มีผล Calibration บนอุปกรณ์ (ระบบจะปรับเทียบอัตโนมัติเมื่อปิดผลเทรดครบ 8 ไม้ หรือกดปุ่มด้านล่าง)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onCalibrateLocalMl,
+                    enabled = !isBusy,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("calibrate_local_ml_button")
+                ) {
+                    Text("คาลิเบรตโมเดล On-Device จากประวัติเทรดจริง", fontWeight = FontWeight.SemiBold)
                 }
             }
         }

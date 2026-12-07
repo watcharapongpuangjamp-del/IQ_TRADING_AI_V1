@@ -40,12 +40,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.model.BackendHealthState
+import com.example.model.BiometricCapabilityStatus
 import com.example.model.BrokerDryRunReport
 import com.example.model.DiagnosticCheckStatus
 import com.example.model.ExecutionMode
 import com.example.model.LiveReadinessReport
 import com.example.model.RiskPolicy
 import com.example.model.SystemDiagnosticsReport
+import com.example.security.rememberBiometricAuthenticator
 import com.example.ui.theme.LocalTradingColors
 
 @Composable
@@ -60,9 +62,12 @@ fun DiagnosticsLiveGatePanel(
     modifier: Modifier = Modifier,
     dryRunReport: BrokerDryRunReport? = null,
     isDryRunBusy: Boolean = false,
-    onRunBrokerDryRun: () -> Unit = {}
+    onRunBrokerDryRun: () -> Unit = {},
+    biometricCapability: BiometricCapabilityStatus = BiometricCapabilityStatus.UNAVAILABLE,
+    onAuthFeedback: (String) -> Unit = {}
 ) {
     val tradingColors = LocalTradingColors.current
+    val biometricAuth = rememberBiometricAuthenticator()
     var showConfirmLiveDialog by remember { mutableStateOf(false) }
 
     Column(
@@ -474,7 +479,20 @@ fun DiagnosticsLiveGatePanel(
                 Button(
                     onClick = {
                         showConfirmLiveDialog = false
-                        onSwitchMode(ExecutionMode.LIVE, true)
+                        if (biometricCapability.canAuthenticate) {
+                            biometricAuth.authenticate(
+                                title = "ยืนยันตัวตนก่อนเปิดโหมด LIVE",
+                                subtitle = "สแกนลายนิ้วมือ Face ID หรือใส่ PIN เครื่องเพื่อเปิดเทรดจริง"
+                            ) { granted, err ->
+                                if (granted) {
+                                    onSwitchMode(ExecutionMode.LIVE, true)
+                                } else if (!err.isNullOrBlank()) {
+                                    onAuthFeedback(err)
+                                }
+                            }
+                        } else {
+                            onSwitchMode(ExecutionMode.LIVE, true)
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = tradingColors.warning,

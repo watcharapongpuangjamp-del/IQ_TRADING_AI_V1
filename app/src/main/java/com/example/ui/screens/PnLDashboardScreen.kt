@@ -59,6 +59,7 @@ import com.example.engine.TradeJournalExporter
 import com.example.model.BackendOrderSummary
 import com.example.model.DailyPnLSummary
 import com.example.model.ExecutionSource
+import com.example.model.LocalOrderLedgerEntry
 import com.example.model.OrderLifecycleEvent
 import com.example.model.OrderLifecycleState
 import com.example.model.PerformanceAnalyticsReport
@@ -87,6 +88,7 @@ fun PnLDashboardScreen(
     onReconcileOrders: (String?) -> Unit = {},
     onSelectBackendOrder: (String) -> Unit = {},
     onClearOrderEvents: () -> Unit = {},
+    orderLedger: List<LocalOrderLedgerEntry> = emptyList(),
     onExportFeedback: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -267,6 +269,102 @@ fun PnLDashboardScreen(
                 selectedOriginFilter = analyticsOriginFilter,
                 onSelectOriginFilter = onSelectAnalyticsOrigin
             )
+        }
+
+        // Durable Room Order Ledger Audit (Standalone + Hybrid Crash/Restart Recovery)
+        if (orderLedger.isNotEmpty()) {
+            item {
+                val unresolvedLocal = orderLedger.count {
+                    it.lifecycleState == OrderLifecycleState.PENDING ||
+                        it.lifecycleState == OrderLifecycleState.UNKNOWN ||
+                        it.lifecycleState == OrderLifecycleState.SUBMITTED ||
+                        it.lifecycleState == OrderLifecycleState.ACCEPTED
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "Room Order Ledger (${orderLedger.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Text(
+                            text = if (unresolvedLocal > 0) "ค้างตรวจสอบในเครื่อง $unresolvedLocal รายการ" else "บัญชีคำสั่ง SQLite ปิดครบถ้วน",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (unresolvedLocal > 0) tradingColors.warning else tradingColors.bullish
+                        )
+                    }
+                    if (unresolvedLocal > 0) {
+                        Button(
+                            onClick = { onReconcileOrders(null) },
+                            enabled = !isReconciling,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = tradingColors.warning,
+                                contentColor = tradingColors.surfaceCanvas
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("reconcile_local_ledger_button")
+                        ) {
+                            Text(if (isReconciling) "กำลังตรวจ..." else "Reconcile Ledger", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            items(orderLedger.take(8), key = { "ledger_${it.orderId}" }) { entry ->
+                val ledgerColor = when (entry.lifecycleState) {
+                    OrderLifecycleState.SETTLED -> if (entry.pnl >= 0) tradingColors.bullish else tradingColors.bearish
+                    OrderLifecycleState.PENDING, OrderLifecycleState.SUBMITTED, OrderLifecycleState.ACCEPTED -> tradingColors.warning
+                    OrderLifecycleState.UNKNOWN, OrderLifecycleState.REJECTED, OrderLifecycleState.FAILED -> tradingColors.bearish
+                    OrderLifecycleState.CREATED, OrderLifecycleState.VALIDATED, OrderLifecycleState.AUTHORIZED -> tradingColors.cyan
+                }
+                Surface(
+                    color = tradingColors.surfaceElevated,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (entry.lifecycleState == OrderLifecycleState.UNKNOWN) tradingColors.bearish.copy(alpha = 0.7f) else tradingColors.cardBorder
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("order_ledger_row_${entry.orderId}")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "${entry.instrument} ${entry.direction} • ${entry.lifecycleState.name}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = ledgerColor,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Corr: ${entry.correlationId.take(10)} • ${entry.executionMode.name} • $${String.format("%.2f", entry.amount)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = if (entry.lifecycleState == OrderLifecycleState.SETTLED) {
+                                "${if (entry.pnl >= 0) "+" else "-"}$${String.format("%.2f", abs(entry.pnl))}"
+                            } else {
+                                entry.lifecycleState.name
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            color = ledgerColor,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
         }
 
         // Backend Execution Lifecycle & Reconciliation Section

@@ -45,7 +45,9 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import com.example.engine.LocalMlModelEngine
+import com.example.model.AutoBacktestGateStatus
 import com.example.model.BacktestReport
+import com.example.model.LocalMlCalibrationState
 import com.example.model.MlModelSummary
 import com.example.model.RiskPolicy
 import com.example.model.SelectableMlModel
@@ -86,6 +88,9 @@ fun StrategyRiskScreen(
     selectableMlModels: List<SelectableMlModel> = LocalMlModelEngine.BUILTIN_MODELS,
     selectedMlModelId: String = LocalMlModelEngine.MODEL_XGB_ENSEMBLE,
     onSelectMlModel: (String) -> Unit = {},
+    mlCalibrations: List<LocalMlCalibrationState> = emptyList(),
+    onCalibrateLocalMl: () -> Unit = {},
+    autoBacktestGate: AutoBacktestGateStatus? = null,
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -482,7 +487,9 @@ fun StrategyRiskScreen(
                         onRollbackModel = onRollbackMlModel,
                         selectableMlModels = selectableMlModels,
                         selectedMlModelId = selectedMlModelId,
-                        onSelectMlModel = onSelectMlModel
+                        onSelectMlModel = onSelectMlModel,
+                        mlCalibrations = mlCalibrations,
+                        onCalibrateLocalMl = onCalibrateLocalMl
                     )
                 }
             } else {
@@ -492,7 +499,8 @@ fun StrategyRiskScreen(
                         defaultStake = strategy.tradeAmount,
                         report = backtestReport,
                         isBusy = isBacktestBusy,
-                        onRunBacktest = onRunBacktest
+                        onRunBacktest = onRunBacktest,
+                        autoBacktestGate = autoBacktestGate
                     )
                 }
             }

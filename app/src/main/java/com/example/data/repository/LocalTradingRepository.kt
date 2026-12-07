@@ -2,17 +2,24 @@ package com.example.data.repository
 
 import com.example.data.local.CachedCandleEntity
 import com.example.data.local.LocalDailySummaryEntity
+import com.example.data.local.LocalMlCalibrationEntity
+import com.example.data.local.LocalOrderLedgerEntity
 import com.example.data.local.LocalRiskPolicyEntity
 import com.example.data.local.LocalStrategyConfigEntity
 import com.example.data.local.LocalTradeCacheEntity
 import com.example.data.local.LocalUserProfileEntity
 import com.example.data.local.TradingDao
 import com.example.data.local.TradingDatabase
+import com.example.model.BackupImportStrategy
 import com.example.model.Candle
 import com.example.model.DailyPnLSummary
+import com.example.model.DriftStatus
 import com.example.model.ExecutionMode
 import com.example.model.ExecutionSource
 import com.example.model.LocalDatabaseStats
+import com.example.model.LocalMlCalibrationState
+import com.example.model.LocalOrderLedgerEntry
+import com.example.model.OrderLifecycleState
 import com.example.model.RiskPolicy
 import com.example.model.StrategyConfig
 import com.example.model.Timeframe
@@ -20,6 +27,7 @@ import com.example.model.TradeDirection
 import com.example.model.TradeRecord
 import com.example.model.TradeStatus
 import com.example.model.UserProfile
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -284,6 +292,207 @@ class LocalTradingRepository(
         }
     }
 
+    // --- Durable Order Ledger & Reconciliation ---
+
+    fun observeOrderLedger(userId: String): Flow<List<LocalOrderLedgerEntry>> =
+        tradingDao.observeOrderLedger(userId).map { list -> list.map { it.toDomain() } }
+
+    suspend fun getUnresolvedOrderLedgerOnce(userId: String): List<LocalOrderLedgerEntry> =
+        withContext(Dispatchers.IO) {
+            tradingDao.getUnresolvedOrderLedgerOnce(userId).map { it.toDomain() }
+        }
+
+    suspend fun getOrderLedgerOnce(userId: String): List<LocalOrderLedgerEntry> =
+        withContext(Dispatchers.IO) {
+            tradingDao.getOrderLedgerOnce(userId).map { it.toDomain() }
+        }
+
+    suspend fun getOrderByIdempotencyKey(idempotencyKey: String): LocalOrderLedgerEntry? =
+        withContext(Dispatchers.IO) {
+            tradingDao.getOrderByIdempotencyKey(idempotencyKey)?.toDomain()
+        }
+
+    suspend fun upsertOrderLedger(entry: LocalOrderLedgerEntry): Result<Unit> = runLocalWrite {
+        tradingDao.upsertOrderLedger(entry.toEntity())
+    }
+
+    suspend fun updateOrderLedgerStatus(
+        orderId: String,
+        lifecycleState: OrderLifecycleState,
+        brokerOrderId: String? = null,
+        exitPrice: Double = 0.0,
+        pnl: Double = 0.0,
+        retryCount: Int = 0,
+        lastError: String? = null
+    ): Result<Unit> = runLocalWrite {
+        tradingDao.updateOrderLedgerStatus(
+            orderId = orderId,
+            lifecycleState = lifecycleState.name,
+            brokerOrderId = brokerOrderId,
+            exitPrice = exitPrice,
+            pnl = pnl,
+            retryCount = retryCount,
+            lastError = lastError?.take(400),
+            updatedAtMillis = System.currentTimeMillis()
+        )
+    }
+
+    // --- On-Device ML Calibration State ---
+
+    fun observeMlCalibrationStates(): Flow<List<LocalMlCalibrationState>> =
+        tradingDao.observeMlCalibrationStates().map { list -> list.map { it.toDomain() } }
+
+    suspend fun getMlCalibrationStatesOnce(): List<LocalMlCalibrationState> =
+        withContext(Dispatchers.IO) {
+            tradingDao.getMlCalibrationStatesOnce().map { it.toDomain() }
+        }
+
+    suspend fun saveMlCalibrationState(state: LocalMlCalibrationState): Result<Unit> = runLocalWrite {
+        tradingDao.upsertMlCalibrationState(state.toEntity())
+    }
+
+    // --- Full Local Backup Export / Import Snapshot ---
+
+    data class LocalBackupSnapshot(
+        val userProfile: UserProfile?,
+        val strategies: List<StrategyConfig>,
+        val riskPolicy: RiskPolicy?,
+        val trades: List<TradeRecord>,
+        val dailySummaries: List<DailyPnLSummary>,
+        val orderLedger: List<LocalOrderLedgerEntry>,
+        val mlCalibrations: List<LocalMlCalibrationState>,
+        val recentCandlesCount: Int
+    )
+
+    suspend fun exportUserSnapshotOnce(userId: String): Result<LocalBackupSnapshot> = runLocalWrite {
+        LocalBackupSnapshot(
+            userProfile = tradingDao.getUserProfileOnce(userId)?.toDomain(),
+            strategies = tradingDao.getStrategiesOnce(userId).map { it.toDomain() },
+            riskPolicy = tradingDao.getRiskPolicyOnce(userId)?.toDomain(),
+            trades = tradingDao.getAllTradesOnce(userId).map { it.toDomain() },
+            dailySummaries = tradingDao.getDailySummariesOnce(userId).map { it.toDomain() },
+            orderLedger = tradingDao.getOrderLedgerOnce(userId).map { it.toDomain() },
+            mlCalibrations = tradingDao.getMlCalibrationStatesOnce().map { it.toDomain() },
+            recentCandlesCount = tradingDao.getRecentCandlesOnce().size
+        )
+    }
+
+    suspend fun importUserSnapshot(
+        targetUserId: String,
+        snapshot: LocalBackupSnapshot,
+        strategy: BackupImportStrategy
+    ): Result<Int> = runLocalWrite {
+        val now = System.currentTimeMillis()
+        var importedRows = 0
+
+        val existingProfile = tradingDao.getUserProfileOnce(targetUserId)
+        snapshot.userProfile?.let { prof ->
+            if (strategy == BackupImportStrategy.REPLACE_ALL || existingProfile == null) {
+                tradingDao.upsertUserProfile(
+                    LocalUserProfileEntity(
+                        userId = targetUserId,
+                        displayName = prof.displayName.trim().take(100).ifBlank { "Local Trader" },
+                        email = prof.email,
+                        executionMode = ExecutionMode.SIMULATION.name, // Never auto-enable LIVE from backup
+                        simulationBalance = prof.simulationBalance.coerceIn(0.0, 10_000_000.0),
+                        lastSavedAtMillis = now,
+                        createdAtMillis = prof.createdAtMillis.takeIf { it > 0L } ?: now,
+                        updatedAtMillis = now
+                    )
+                )
+                importedRows++
+            }
+        }
+
+        val existingRisk = tradingDao.getRiskPolicyOnce(targetUserId)
+        snapshot.riskPolicy?.let { pol ->
+            if (strategy == BackupImportStrategy.REPLACE_ALL || existingRisk == null) {
+                tradingDao.upsertRiskPolicy(pol.copy(userId = targetUserId).toEntity(targetUserId, now))
+                importedRows++
+            }
+        }
+
+        val existingStratIds = tradingDao.getStrategiesOnce(targetUserId).map { it.id }.toSet()
+        for (strat in snapshot.strategies) {
+            if (strategy == BackupImportStrategy.REPLACE_ALL || strat.id !in existingStratIds) {
+                tradingDao.upsertStrategy(strat.copy(userId = targetUserId).toEntity(targetUserId, now))
+                importedRows++
+            }
+        }
+
+        val existingTradeIds = tradingDao.getAllTradesOnce(targetUserId).map { it.tradeId }.toSet()
+        for (trade in snapshot.trades) {
+            if (strategy == BackupImportStrategy.REPLACE_ALL || trade.id !in existingTradeIds) {
+                tradingDao.upsertTrade(
+                    LocalTradeCacheEntity(
+                        tradeId = trade.id.ifBlank { "imp_${UUID.randomUUID().toString().take(10)}" },
+                        userId = targetUserId,
+                        instrument = trade.instrument,
+                        timeframe = trade.timeframe,
+                        direction = trade.direction,
+                        mode = trade.mode,
+                        amount = trade.amount,
+                        payoutRate = trade.payoutRate,
+                        entryPrice = trade.entryPrice,
+                        exitPrice = trade.exitPrice,
+                        status = trade.status,
+                        pnl = trade.pnl,
+                        strategyName = trade.strategyName,
+                        marketRegime = trade.marketRegime,
+                        confidenceScore = trade.confidenceScore,
+                        calibratedProbability = trade.calibratedProbability,
+                        explanation = trade.explanation,
+                        createdAtMillis = trade.createdAtMillis,
+                        syncedToCloud = true,
+                        executionSource = ExecutionSource.safeValueOf(trade.executionSource).name
+                    )
+                )
+                importedRows++
+            }
+        }
+
+        val existingSummaryKeys = tradingDao.getDailySummariesOnce(targetUserId).map { it.dateKey }.toSet()
+        for (sum in snapshot.dailySummaries) {
+            if (strategy == BackupImportStrategy.REPLACE_ALL || sum.dateKey !in existingSummaryKeys) {
+                val sid = "${targetUserId}_${sum.dateKey}"
+                tradingDao.upsertDailySummary(
+                    LocalDailySummaryEntity(
+                        summaryId = sid,
+                        userId = targetUserId,
+                        dateKey = sum.dateKey,
+                        totalTrades = sum.totalTrades,
+                        wins = sum.wins,
+                        losses = sum.losses,
+                        netPnl = sum.netPnl,
+                        consecutiveLosses = sum.consecutiveLosses,
+                        peakDrawdown = sum.peakDrawdown,
+                        createdAtMillis = sum.createdAtMillis.takeIf { it > 0L } ?: now,
+                        updatedAtMillis = now
+                    )
+                )
+                importedRows++
+            }
+        }
+
+        val existingOrderKeys = tradingDao.getOrderLedgerOnce(targetUserId).map { it.idempotencyKey }.toSet()
+        for (order in snapshot.orderLedger) {
+            if (strategy == BackupImportStrategy.REPLACE_ALL || order.idempotencyKey !in existingOrderKeys) {
+                tradingDao.upsertOrderLedger(order.copy(userId = targetUserId).toEntity())
+                importedRows++
+            }
+        }
+
+        val existingCalIds = tradingDao.getMlCalibrationStatesOnce().map { it.modelId }.toSet()
+        for (cal in snapshot.mlCalibrations) {
+            if (strategy == BackupImportStrategy.REPLACE_ALL || cal.modelId !in existingCalIds) {
+                tradingDao.upsertMlCalibrationState(cal.toEntity())
+                importedRows++
+            }
+        }
+
+        importedRows
+    }
+
     private suspend inline fun <T> runLocalWrite(crossinline block: suspend () -> T): Result<T> {
         return try {
             val value = withContext(Dispatchers.IO) { block() }
@@ -428,5 +637,101 @@ class LocalTradingRepository(
             createdAtMillis = createdAtMillis,
             updatedAtMillis = updatedAtMillis
         )
+
+        internal fun LocalOrderLedgerEntity.toDomain(): LocalOrderLedgerEntry = LocalOrderLedgerEntry(
+            orderId = orderId,
+            userId = userId,
+            idempotencyKey = idempotencyKey,
+            correlationId = correlationId,
+            brokerOrderId = brokerOrderId,
+            instrument = instrument,
+            timeframe = timeframe,
+            direction = direction,
+            amount = amount,
+            executionMode = ExecutionMode.safeValueOf(executionMode),
+            executionSource = ExecutionSource.safeValueOf(executionSource),
+            lifecycleState = OrderLifecycleState.safeValueOf(lifecycleState),
+            entryPrice = entryPrice,
+            exitPrice = exitPrice,
+            pnl = pnl,
+            expiresAtMillis = expiresAtMillis,
+            retryCount = retryCount,
+            lastError = lastError,
+            createdAtMillis = createdAtMillis,
+            updatedAtMillis = updatedAtMillis
+        )
+
+        internal fun LocalOrderLedgerEntry.toEntity(): LocalOrderLedgerEntity = LocalOrderLedgerEntity(
+            orderId = orderId,
+            userId = userId,
+            idempotencyKey = idempotencyKey,
+            correlationId = correlationId,
+            brokerOrderId = brokerOrderId,
+            instrument = instrument,
+            timeframe = timeframe,
+            direction = direction,
+            amount = amount,
+            executionMode = executionMode.name,
+            executionSource = executionSource.name,
+            lifecycleState = lifecycleState.name,
+            entryPrice = entryPrice,
+            exitPrice = exitPrice,
+            pnl = pnl,
+            expiresAtMillis = expiresAtMillis,
+            retryCount = retryCount,
+            lastError = lastError?.take(400),
+            createdAtMillis = createdAtMillis,
+            updatedAtMillis = updatedAtMillis
+        )
+
+        internal fun LocalMlCalibrationEntity.toDomain(): LocalMlCalibrationState {
+            val weights = mutableMapOf<String, Double>()
+            runCatching {
+                val obj = JSONObject(featureWeightsJson.ifBlank { "{}" })
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optDouble(k, 1.0)
+                    if (!v.isNaN() && !v.isInfinite()) weights[k] = v
+                }
+            }
+            return LocalMlCalibrationState(
+                modelId = modelId,
+                sampleCount = sampleCount,
+                plattSlope = plattSlope,
+                plattIntercept = plattIntercept,
+                outOfSampleAccuracy = outOfSampleAccuracy,
+                brierScore = brierScore,
+                expectedCalibrationError = expectedCalibrationError,
+                baselineWinRate = baselineWinRate,
+                liveWinRate = liveWinRate,
+                driftStatus = DriftStatus.safeValueOf(driftStatus),
+                driftScore = driftScore,
+                driftNotes = driftNotes,
+                featureWeights = weights,
+                lastCalibratedAtMillis = lastCalibratedAtMillis
+            )
+        }
+
+        internal fun LocalMlCalibrationState.toEntity(): LocalMlCalibrationEntity {
+            val obj = JSONObject()
+            featureWeights.forEach { (k, v) -> obj.put(k, v) }
+            return LocalMlCalibrationEntity(
+                modelId = modelId,
+                sampleCount = sampleCount,
+                plattSlope = plattSlope,
+                plattIntercept = plattIntercept,
+                outOfSampleAccuracy = outOfSampleAccuracy,
+                brierScore = brierScore,
+                expectedCalibrationError = expectedCalibrationError,
+                baselineWinRate = baselineWinRate,
+                liveWinRate = liveWinRate,
+                driftStatus = driftStatus.name,
+                driftScore = driftScore,
+                driftNotes = driftNotes.take(400),
+                featureWeightsJson = obj.toString(),
+                lastCalibratedAtMillis = lastCalibratedAtMillis
+            )
+        }
     }
 }

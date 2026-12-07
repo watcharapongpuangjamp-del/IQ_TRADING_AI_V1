@@ -1,5 +1,6 @@
 package com.example.engine
 
+import com.example.model.AutoBacktestGateStatus
 import com.example.model.BackendHealthState
 import com.example.model.Candle
 import com.example.model.DataQualitySummary
@@ -11,7 +12,9 @@ import com.example.model.ExecutionMode
 import com.example.model.IntegrationSettings
 import com.example.model.InternetConnectionStatus
 import com.example.model.LocalDatabaseStats
+import com.example.model.LocalMlCalibrationState
 import com.example.model.MlModelSummary
+import com.example.model.PlayIntegrityVerdictStatus
 import com.example.model.RiskPolicy
 import com.example.model.SecurityRiskLevel
 import com.example.model.SystemDiagnosticsReport
@@ -19,8 +22,8 @@ import com.example.model.TradeDirection
 import com.example.model.WebSocketConnectionState
 
 /**
- * Runs non-destructive self-checks across Local Room SQLite, Risk Fail-Closed Guard,
- * Candle Validation, WebSocket Connectivity, ML Drift Posture, and 5-Step Live Gate.
+ * Runs non-destructive self-checks across Local Room SQLite v7, Risk Fail-Closed Guard,
+ * Candle Validation, Play Integrity / APK Anti-Tamper, On-Device ML Calibration, and 5-Step Live Gate.
  */
 object SystemDiagnosticsRunner {
 
@@ -38,14 +41,16 @@ object SystemDiagnosticsRunner {
         vaultRoundTripOk: Boolean = true,
         internetStatus: InternetConnectionStatus = InternetConnectionStatus(),
         deviceSecurity: DeviceSecurityReport = DeviceSecurityReport(),
-        blockLiveOnRooted: Boolean = true
+        blockLiveOnRooted: Boolean = true,
+        autoBacktestGate: AutoBacktestGateStatus? = null,
+        mlCalibration: LocalMlCalibrationState? = null
     ): SystemDiagnosticsReport {
         val checks = mutableListOf<DiagnosticCheckItem>()
 
         // 1. Local Room SQLite Store
         checks += DiagnosticCheckItem(
             checkId = "local_sqlite",
-            title = "Local SQLite (Room v4)",
+            title = "Local SQLite (Room v7)",
             status = DiagnosticCheckStatus.PASS,
             detail = "${dbStats.databaseName}: ${dbStats.totalTrades} trades, ${dbStats.totalCachedCandles} candles, ${dbStats.totalStrategies} strategies"
         )
@@ -192,6 +197,45 @@ object SystemDiagnosticsRunner {
             detail = "${deviceSecurity.summaryMessage} • ${deviceSecurity.biometricSummaryTh}"
         )
 
+        // 9. Play Integrity & APK Anti-Tamper
+        val integrityStatus = when {
+            deviceSecurity.isApkTampered || deviceSecurity.playIntegrityStatus == PlayIntegrityVerdictStatus.FAILED_INTEGRITY ->
+                DiagnosticCheckStatus.FAIL
+            deviceSecurity.playIntegrityStatus == PlayIntegrityVerdictStatus.VERIFIED_PLAY ->
+                DiagnosticCheckStatus.PASS
+            else -> DiagnosticCheckStatus.WARN
+        }
+        checks += DiagnosticCheckItem(
+            checkId = "play_integrity",
+            title = "Play Integrity & APK Signature",
+            status = integrityStatus,
+            detail = "${deviceSecurity.playIntegrityStatus.labelTh} • ${deviceSecurity.playIntegrityDetail}"
+        )
+
+        // 10. Walk-Forward Gate & On-Device ML Calibration
+        if (autoBacktestGate != null) {
+            checks += DiagnosticCheckItem(
+                checkId = "walk_forward_gate",
+                title = "Walk-Forward Validation Gate",
+                status = if (autoBacktestGate.passed) DiagnosticCheckStatus.PASS else DiagnosticCheckStatus.WARN,
+                detail = autoBacktestGate.summaryReason
+            )
+        }
+        if (mlCalibration != null) {
+            val calStatus = when (mlCalibration.driftStatus) {
+                DriftStatus.DRIFT_DETECTED -> DiagnosticCheckStatus.FAIL
+                DriftStatus.WARNING -> DiagnosticCheckStatus.WARN
+                DriftStatus.HEALTHY -> if (mlCalibration.sampleCount >= 8) DiagnosticCheckStatus.PASS else DiagnosticCheckStatus.WARN
+            }
+            checks += DiagnosticCheckItem(
+                checkId = "on_device_ml_cal",
+                title = "On-Device ML Calibration",
+                status = calStatus,
+                detail = mlCalibration.driftNotes
+            )
+        }
+
+        val effectiveDrift = mlCalibration?.driftStatus ?: activeMlModel?.driftStatus ?: DriftStatus.HEALTHY
         val readiness = LiveReadinessEvaluator.evaluateLocal(
             backendHealth = backendHealth,
             riskPolicy = riskPolicy,
@@ -201,7 +245,9 @@ object SystemDiagnosticsRunner {
             currentMode = currentMode,
             ownerConfirmed = currentMode == ExecutionMode.LIVE,
             deviceSecurity = deviceSecurity,
-            blockLiveOnRooted = blockLiveOnRooted
+            blockLiveOnRooted = blockLiveOnRooted,
+            autoBacktestGate = autoBacktestGate,
+            mlDriftStatus = effectiveDrift
         )
 
         val overall = when {

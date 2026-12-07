@@ -126,6 +126,54 @@ data class LocalDailySummaryEntity(
     val updatedAtMillis: Long
 )
 
+@Entity(
+    tableName = "local_order_ledger",
+    indices = [
+        Index(value = ["idempotencyKey"], unique = true),
+        Index(value = ["userId", "lifecycleState"])
+    ]
+)
+data class LocalOrderLedgerEntity(
+    @PrimaryKey val orderId: String,
+    val userId: String,
+    val idempotencyKey: String,
+    val correlationId: String,
+    val brokerOrderId: String? = null,
+    val instrument: String,
+    val timeframe: String,
+    val direction: String,
+    val amount: Double,
+    val executionMode: String,
+    val executionSource: String,
+    val lifecycleState: String,
+    val entryPrice: Double = 0.0,
+    val exitPrice: Double = 0.0,
+    val pnl: Double = 0.0,
+    val expiresAtMillis: Long = 0L,
+    val retryCount: Int = 0,
+    val lastError: String? = null,
+    val createdAtMillis: Long,
+    val updatedAtMillis: Long
+)
+
+@Entity(tableName = "local_ml_calibration_states")
+data class LocalMlCalibrationEntity(
+    @PrimaryKey val modelId: String,
+    val sampleCount: Int,
+    val plattSlope: Double,
+    val plattIntercept: Double,
+    val outOfSampleAccuracy: Double,
+    val brierScore: Double,
+    val expectedCalibrationError: Double,
+    val baselineWinRate: Double,
+    val liveWinRate: Double,
+    val driftStatus: String,
+    val driftScore: Double,
+    val driftNotes: String,
+    val featureWeightsJson: String,
+    val lastCalibratedAtMillis: Long
+)
+
 @Dao
 interface TradingDao {
     // --- Candles ---
@@ -210,6 +258,63 @@ interface TradingDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertDailySummary(summary: LocalDailySummaryEntity)
+
+    @Query("SELECT * FROM local_daily_summaries WHERE userId = :userId ORDER BY dateKey DESC")
+    suspend fun getDailySummariesOnce(userId: String): List<LocalDailySummaryEntity>
+
+    @Query("SELECT * FROM local_trade_logs WHERE userId = :userId ORDER BY createdAtMillis DESC")
+    suspend fun getAllTradesOnce(userId: String): List<LocalTradeCacheEntity>
+
+    @Query("SELECT * FROM cached_candles ORDER BY timestampMillis ASC LIMIT 1000")
+    suspend fun getRecentCandlesOnce(): List<CachedCandleEntity>
+
+    // --- Durable Order Ledger (Idempotency + Reconciliation) ---
+    @Query("SELECT * FROM local_order_ledger WHERE userId = :userId ORDER BY createdAtMillis DESC LIMIT 200")
+    fun observeOrderLedger(userId: String): Flow<List<LocalOrderLedgerEntity>>
+
+    @Query("SELECT * FROM local_order_ledger WHERE userId = :userId ORDER BY createdAtMillis DESC LIMIT 200")
+    suspend fun getOrderLedgerOnce(userId: String): List<LocalOrderLedgerEntity>
+
+    @Query("SELECT * FROM local_order_ledger WHERE idempotencyKey = :idempotencyKey LIMIT 1")
+    suspend fun getOrderByIdempotencyKey(idempotencyKey: String): LocalOrderLedgerEntity?
+
+    @Query("SELECT * FROM local_order_ledger WHERE orderId = :orderId LIMIT 1")
+    suspend fun getOrderById(orderId: String): LocalOrderLedgerEntity?
+
+    @Query("SELECT * FROM local_order_ledger WHERE userId = :userId AND lifecycleState IN ('PENDING', 'UNKNOWN', 'SUBMITTED', 'ACCEPTED') ORDER BY createdAtMillis ASC")
+    suspend fun getUnresolvedOrderLedgerOnce(userId: String): List<LocalOrderLedgerEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertOrderLedger(order: LocalOrderLedgerEntity)
+
+    @Query(
+        "UPDATE local_order_ledger SET lifecycleState = :lifecycleState, brokerOrderId = COALESCE(:brokerOrderId, brokerOrderId), " +
+            "exitPrice = :exitPrice, pnl = :pnl, retryCount = :retryCount, lastError = :lastError, updatedAtMillis = :updatedAtMillis " +
+            "WHERE orderId = :orderId"
+    )
+    suspend fun updateOrderLedgerStatus(
+        orderId: String,
+        lifecycleState: String,
+        brokerOrderId: String?,
+        exitPrice: Double,
+        pnl: Double,
+        retryCount: Int,
+        lastError: String?,
+        updatedAtMillis: Long
+    )
+
+    // --- On-Device ML Calibration State ---
+    @Query("SELECT * FROM local_ml_calibration_states")
+    fun observeMlCalibrationStates(): Flow<List<LocalMlCalibrationEntity>>
+
+    @Query("SELECT * FROM local_ml_calibration_states")
+    suspend fun getMlCalibrationStatesOnce(): List<LocalMlCalibrationEntity>
+
+    @Query("SELECT * FROM local_ml_calibration_states WHERE modelId = :modelId LIMIT 1")
+    suspend fun getMlCalibrationStateOnce(modelId: String): LocalMlCalibrationEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMlCalibrationState(state: LocalMlCalibrationEntity)
 }
 
 @Database(
@@ -219,9 +324,11 @@ interface TradingDao {
         LocalUserProfileEntity::class,
         LocalStrategyConfigEntity::class,
         LocalRiskPolicyEntity::class,
-        LocalDailySummaryEntity::class
+        LocalDailySummaryEntity::class,
+        LocalOrderLedgerEntity::class,
+        LocalMlCalibrationEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class TradingDatabase : RoomDatabase() {
@@ -373,6 +480,68 @@ abstract class TradingDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `local_order_ledger` (
+                        `orderId` TEXT NOT NULL,
+                        `userId` TEXT NOT NULL,
+                        `idempotencyKey` TEXT NOT NULL,
+                        `correlationId` TEXT NOT NULL,
+                        `brokerOrderId` TEXT,
+                        `instrument` TEXT NOT NULL,
+                        `timeframe` TEXT NOT NULL,
+                        `direction` TEXT NOT NULL,
+                        `amount` REAL NOT NULL,
+                        `executionMode` TEXT NOT NULL,
+                        `executionSource` TEXT NOT NULL,
+                        `lifecycleState` TEXT NOT NULL,
+                        `entryPrice` REAL NOT NULL,
+                        `exitPrice` REAL NOT NULL,
+                        `pnl` REAL NOT NULL,
+                        `expiresAtMillis` INTEGER NOT NULL,
+                        `retryCount` INTEGER NOT NULL,
+                        `lastError` TEXT,
+                        `createdAtMillis` INTEGER NOT NULL,
+                        `updatedAtMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`orderId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_local_order_ledger_idempotencyKey` " +
+                        "ON `local_order_ledger` (`idempotencyKey`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_local_order_ledger_userId_lifecycleState` " +
+                        "ON `local_order_ledger` (`userId`, `lifecycleState`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `local_ml_calibration_states` (
+                        `modelId` TEXT NOT NULL,
+                        `sampleCount` INTEGER NOT NULL,
+                        `plattSlope` REAL NOT NULL,
+                        `plattIntercept` REAL NOT NULL,
+                        `outOfSampleAccuracy` REAL NOT NULL,
+                        `brierScore` REAL NOT NULL,
+                        `expectedCalibrationError` REAL NOT NULL,
+                        `baselineWinRate` REAL NOT NULL,
+                        `liveWinRate` REAL NOT NULL,
+                        `driftStatus` TEXT NOT NULL,
+                        `driftScore` REAL NOT NULL,
+                        `driftNotes` TEXT NOT NULL,
+                        `featureWeightsJson` TEXT NOT NULL,
+                        `lastCalibratedAtMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`modelId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: TradingDatabase? = null
 
@@ -383,7 +552,14 @@ abstract class TradingDatabase : RoomDatabase() {
                     TradingDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7
+                    )
                     .build()
                     .also { INSTANCE = it }
             }

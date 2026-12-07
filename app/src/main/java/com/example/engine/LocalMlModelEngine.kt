@@ -71,8 +71,10 @@ object LocalMlModelEngine {
 
     fun buildSelectableCatalog(
         backendModels: List<MlModelSummary>,
-        selectedModelId: String
+        selectedModelId: String,
+        calibrations: List<com.example.model.LocalMlCalibrationState> = emptyList()
     ): List<SelectableMlModel> {
+        val calibrationMap = calibrations.associateBy { it.modelId }
         val remoteSelectable = backendModels
             .filter {
                 it.status.equals("ACTIVE", ignoreCase = true) ||
@@ -94,7 +96,23 @@ object LocalMlModelEngine {
             }
 
         val locals = BUILTIN_MODELS.map { local ->
-            local.copy(isSelected = local.modelId == selectedModelId)
+            val cal = calibrationMap[local.modelId]
+            if (cal != null && cal.sampleCount >= 8) {
+                val driftTag = when (cal.driftStatus) {
+                    com.example.model.DriftStatus.DRIFT_DETECTED -> "DRIFT"
+                    com.example.model.DriftStatus.WARNING -> "WARN"
+                    com.example.model.DriftStatus.HEALTHY -> "CAL (${cal.sampleCount})"
+                }
+                local.copy(
+                    accuracy = cal.outOfSampleAccuracy,
+                    brierScore = cal.brierScore,
+                    isSelected = local.modelId == selectedModelId,
+                    statusLabel = driftTag,
+                    description = "${local.description} • ECE=${String.format("%.3f", cal.expectedCalibrationError)}"
+                )
+            } else {
+                local.copy(isSelected = local.modelId == selectedModelId)
+            }
         }
         val combined = remoteSelectable + locals
         if (combined.none { it.isSelected } && locals.isNotEmpty()) {
@@ -115,7 +133,8 @@ object LocalMlModelEngine {
         candles: List<Candle>,
         snapshot: TechnicalSnapshot,
         strategy: StrategyConfig,
-        selectedModelId: String = MODEL_XGB_ENSEMBLE
+        selectedModelId: String = MODEL_XGB_ENSEMBLE,
+        calibrationState: com.example.model.LocalMlCalibrationState? = null
     ): SignalAnalysis {
         val modelSpec = BUILTIN_MODELS.firstOrNull { it.modelId == selectedModelId } ?: BUILTIN_MODELS.first()
 
@@ -138,6 +157,11 @@ object LocalMlModelEngine {
 
         val lastPrice = candles.last().close.coerceAtLeast(1e-6)
         val prevClose = candles[candles.lastIndex - 1].close.coerceAtLeast(1e-6)
+        val isCalibrated = calibrationState != null && calibrationState.sampleCount >= 8
+        val trendWeight = if (isCalibrated) (calibrationState?.featureWeights?.get("trend") ?: 1.0).coerceIn(0.65, 1.35) else 1.0
+        val momWeight = if (isCalibrated) (calibrationState?.featureWeights?.get("momentum") ?: 1.0).coerceIn(0.70, 1.30) else 1.0
+        val meanRevWeight = if (isCalibrated) (calibrationState?.featureWeights?.get("mean_reversion") ?: 1.0).coerceIn(0.65, 1.35) else 1.0
+        val volWeight = if (isCalibrated) (calibrationState?.featureWeights?.get("volatility_damp") ?: 1.0).coerceIn(0.70, 1.15) else 1.0
 
         // Standardized causal feature vector
         val emaSpreadNorm = tanh(((snapshot.emaFast - snapshot.emaSlow) / lastPrice) * 650.0)
@@ -166,15 +190,15 @@ object LocalMlModelEngine {
         // Model-family specific scoring (produces distinct, meaningful model behavior & calibration)
         val (logit, featureReasonsBull, featureReasonsBear) = when (modelSpec.modelId) {
             MODEL_XGB_ENSEMBLE -> {
-                val trendTerm = emaSpreadNorm * 1.15 * adxBoost + diSpreadNorm * 0.85
-                val momTerm = macdNorm * 0.95 + candleReturn * 0.45 + patternScore * 0.50
+                val trendTerm = (emaSpreadNorm * 1.15 * adxBoost + diSpreadNorm * 0.85) * trendWeight
+                val momTerm = (macdNorm * 0.95 + candleReturn * 0.45 + patternScore * 0.50) * momWeight
                 val meanRevTerm = if (snapshot.regime in setOf(MarketRegime.SIDEWAYS, MarketRegime.RANGING)) {
-                    (-bbZ * 0.85) + (rsiCentered * 0.70) + (stochBias * 0.55)
+                    ((-bbZ * 0.85) + (rsiCentered * 0.70) + (stochBias * 0.55)) * meanRevWeight
                 } else {
-                    (rsiMomentum * 0.35) + (stochBias * 0.30)
+                    ((rsiMomentum * 0.35) + (stochBias * 0.30)) * meanRevWeight
                 }
                 val interaction = if (emaSpreadNorm * macdNorm > 0) 0.35 * kotlin.math.sign(emaSpreadNorm) else -0.15 * kotlin.math.sign(emaSpreadNorm)
-                val raw = trendTerm + momTerm + meanRevTerm + vwapBias * 0.55 + interaction
+                val raw = (trendTerm + momTerm + meanRevTerm + vwapBias * 0.55 + interaction) * volWeight
                 Triple(
                     raw,
                     buildEvidence(snapshot, strategy, lastPrice, isBull = true, includeVwap = true),
@@ -182,8 +206,9 @@ object LocalMlModelEngine {
                 )
             }
             MODEL_HIST_GBM -> {
-                val volDamp = if (snapshot.regime == MarketRegime.HIGH_VOLATILITY) 0.78 else 1.0
-                val raw = ((macdNorm * 1.25) + (emaSpreadNorm * 1.05) + (-bbZ * 0.55) + (rsiCentered * 0.45) + (vwapBias * 0.40) + (patternScore * 0.45)) * volDamp
+                val volDamp = (if (snapshot.regime == MarketRegime.HIGH_VOLATILITY) 0.78 else 1.0) * volWeight
+                val raw = ((macdNorm * 1.25 * momWeight) + (emaSpreadNorm * 1.05 * trendWeight) +
+                    ((-bbZ * 0.55 + rsiCentered * 0.45) * meanRevWeight) + (vwapBias * 0.40) + (patternScore * 0.45)) * volDamp
                 Triple(
                     raw,
                     buildEvidence(snapshot, strategy, lastPrice, isBull = true, includeVwap = true),
@@ -192,14 +217,14 @@ object LocalMlModelEngine {
             }
             MODEL_RANDOM_FOREST -> {
                 val votes = listOf(
-                    if (emaSpreadNorm > 0.08) 1.0 else if (emaSpreadNorm < -0.08) -1.0 else 0.0,
-                    if (macdNorm > 0.08) 1.0 else if (macdNorm < -0.08) -1.0 else 0.0,
-                    if (snapshot.rsi <= strategy.rsiOversold || -bbZ > 0.75) 1.0 else if (snapshot.rsi >= strategy.rsiOverbought || bbZ > 0.75) -1.0 else 0.0,
-                    if (diSpreadNorm > 0.15) 1.0 else if (diSpreadNorm < -0.15) -1.0 else 0.0,
-                    if (stochBias > 0.25 || patternScore > 0.4) 1.0 else if (stochBias < -0.25 || patternScore < -0.4) -1.0 else 0.0
+                    if (emaSpreadNorm > 0.08) trendWeight else if (emaSpreadNorm < -0.08) -trendWeight else 0.0,
+                    if (macdNorm > 0.08) momWeight else if (macdNorm < -0.08) -momWeight else 0.0,
+                    if (snapshot.rsi <= strategy.rsiOversold || -bbZ > 0.75) meanRevWeight else if (snapshot.rsi >= strategy.rsiOverbought || bbZ > 0.75) -meanRevWeight else 0.0,
+                    if (diSpreadNorm > 0.15) trendWeight else if (diSpreadNorm < -0.15) -trendWeight else 0.0,
+                    if (stochBias > 0.25 || patternScore > 0.4) momWeight else if (stochBias < -0.25 || patternScore < -0.4) -momWeight else 0.0
                 )
                 val consensus = votes.sum() / 5.0
-                val raw = consensus * 2.25 + (vwapBias * 0.25)
+                val raw = (consensus * 2.25 + (vwapBias * 0.25)) * volWeight
                 Triple(
                     raw,
                     buildEvidence(snapshot, strategy, lastPrice, isBull = true, includeVwap = false),
@@ -208,9 +233,13 @@ object LocalMlModelEngine {
             }
             else -> {
                 // Logistic Regression + Platt baseline
-                val raw = (emaSpreadNorm * 0.90) + (macdNorm * 0.80) + (rsiCentered * 0.55) + (diSpreadNorm * 0.50) + (patternScore * 0.35)
+                val raw = (emaSpreadNorm * 0.90 * trendWeight) +
+                    (macdNorm * 0.80 * momWeight) +
+                    (rsiCentered * 0.55 * meanRevWeight) +
+                    (diSpreadNorm * 0.50 * trendWeight) +
+                    (patternScore * 0.35 * momWeight)
                 Triple(
-                    raw * 0.92,
+                    raw * 0.92 * volWeight,
                     buildEvidence(snapshot, strategy, lastPrice, isBull = true, includeVwap = false),
                     buildEvidence(snapshot, strategy, lastPrice, isBull = false, includeVwap = false)
                 )
@@ -218,25 +247,40 @@ object LocalMlModelEngine {
         }
 
         val dominantBull = logit >= 0.0
-        val directionalProb = (1.0 / (1.0 + exp(-abs(logit) * 0.62))).coerceIn(0.50, 0.74)
+        val slope = if (isCalibrated) calibrationState!!.plattSlope.coerceIn(0.35, 1.35) else 0.62
+        val intercept = if (isCalibrated) calibrationState!!.plattIntercept.coerceIn(-0.65, 0.65) else 0.0
+        val directionalProb = (1.0 / (1.0 + exp(-(abs(logit) * slope + intercept)))).coerceIn(0.47, 0.74)
         val regimePenalty = when (snapshot.regime) {
             MarketRegime.HIGH_VOLATILITY -> 10
             MarketRegime.UNKNOWN -> 22
             MarketRegime.SIDEWAYS, MarketRegime.LOW_VOLATILITY -> if (abs(logit) < 0.7) 6 else 0
             else -> 0
         }
-        val confidence = ((50.0 + abs(logit) * 19.5) - regimePenalty)
+        val driftPenalty = when (calibrationState?.driftStatus) {
+            com.example.model.DriftStatus.DRIFT_DETECTED -> 14
+            com.example.model.DriftStatus.WARNING -> 6
+            else -> 0
+        }
+        val confidence = ((50.0 + abs(logit) * 19.5) - regimePenalty - driftPenalty)
             .toInt()
             .coerceIn(15, 96)
 
         val supporting = (if (dominantBull) featureReasonsBull else featureReasonsBear).toMutableList()
         val contradicting = (if (dominantBull) featureReasonsBear else featureReasonsBull).toMutableList()
 
+        if (isCalibrated) {
+            supporting.add(
+                "On-Device Platt Calibrated (${calibrationState!!.sampleCount} ไม้ • Brier=${String.format("%.3f", calibrationState.brierScore)})"
+            )
+        }
         if (supporting.isEmpty()) {
             supporting.add("${modelSpec.displayName} คำนวณค่า Logit=${String.format("%+.2f", logit)} (P=${(directionalProb * 100).toInt()}%)")
         }
         if (snapshot.regime == MarketRegime.HIGH_VOLATILITY) {
             contradicting.add("ความผันผวนสูง (ATR ${String.format("%.2f%%", snapshot.volatilityPct)}) ลดน้ำหนักความเชื่อมั่น")
+        }
+        if (calibrationState?.driftStatus == com.example.model.DriftStatus.DRIFT_DETECTED) {
+            contradicting.add("Model Drift Alert: ${calibrationState.driftNotes}")
         }
 
         val direction = when {
@@ -248,6 +292,8 @@ object LocalMlModelEngine {
         }
 
         val riskAssessment = when {
+            calibrationState?.driftStatus == com.example.model.DriftStatus.DRIFT_DETECTED ->
+                "Model Drift ตรวจพบความแม่นยำลดลง — พิจารณาลดความเสี่ยงหรือสลับโมเดล"
             direction == TradeDirection.NO_TRADE ->
                 "${modelSpec.displayName}: Confidence ${confidence}% ต่ำกว่าเกณฑ์ขั้นต่ำ ${strategy.minConfidence}% — รอจังหวะถัดไป"
             snapshot.regime == MarketRegime.HIGH_VOLATILITY ->
@@ -274,7 +320,11 @@ object LocalMlModelEngine {
             riskAssessment = riskAssessment,
             explanation = explanation,
             expiresAtMillis = System.currentTimeMillis() + (strategy.expirySeconds * 1000L),
-            sourceLabel = "${modelSpec.displayName} (On-Device ML)"
+            sourceLabel = if (isCalibrated) {
+                "${modelSpec.displayName} (Calibrated On-Device)"
+            } else {
+                "${modelSpec.displayName} (On-Device ML)"
+            }
         )
     }
 

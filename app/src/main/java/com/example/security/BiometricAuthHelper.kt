@@ -64,7 +64,15 @@ class BiometricAuthenticatorController(
         title: String,
         subtitle: String,
         onResult: (Boolean, String?) -> Unit
-    ) -> Unit
+    ) -> Unit,
+    private val launchCryptoAuth: (
+        title: String,
+        subtitle: String,
+        cipher: javax.crypto.Cipher?,
+        onResult: (Boolean, javax.crypto.Cipher?, String?) -> Unit
+    ) -> Unit = { title, subtitle, _, cb ->
+        launchAuth(title, subtitle) { granted, msg -> cb(granted, null, msg) }
+    }
 ) {
     fun authenticate(
         title: String = "ยืนยันตัวตนเพื่อเข้าถึงข้อมูลเข้ารหัส",
@@ -72,6 +80,15 @@ class BiometricAuthenticatorController(
         onResult: (granted: Boolean, message: String?) -> Unit
     ) {
         launchAuth(title, subtitle, onResult)
+    }
+
+    fun authenticateWithCryptoObject(
+        title: String = "ยืนยัน Hardware Biometric Key",
+        subtitle: String = "สแกนลายนิ้วมือ/ใบหน้า (Class 3) เพื่อปลดล็อกกุญแจฮาร์ดแวร์ AES-256",
+        cipher: javax.crypto.Cipher?,
+        onResult: (granted: Boolean, unlockedCipher: javax.crypto.Cipher?, message: String?) -> Unit
+    ) {
+        launchCryptoAuth(title, subtitle, cipher, onResult)
     }
 }
 
@@ -98,115 +115,156 @@ fun rememberBiometricAuthenticator(): BiometricAuthenticatorController {
     }
 
     return remember(activity, context) {
-        BiometricAuthenticatorController { title, subtitle, onResult ->
+        val standardAuth: (String, String, (Boolean, String?) -> Unit) -> Unit = { title, subtitle, onResult ->
             if (activity == null || activity.isFinishing || activity.isDestroyed) {
                 onResult(false, "ไม่สามารถเปิดหน้าต่างยืนยันตัวตนได้ในบริบทปัจจุบัน")
-                return@BiometricAuthenticatorController
-            }
-
-            val keyguard = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-            val hasDeviceLock = runCatching { keyguard?.isDeviceSecure == true }.getOrDefault(false)
-            val biometricManager = BiometricManager.from(activity)
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                    BiometricManager.Authenticators.BIOMETRIC_WEAK or
-                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                val canAuth = biometricManager.canAuthenticate(allowed)
-                if (canAuth != BiometricManager.BIOMETRIC_SUCCESS && !hasDeviceLock) {
-                    onResult(
-                        false,
-                        "อุปกรณ์ยังไม่ได้ตั้งค่าลายนิ้วมือ, Face ID หรือ PIN ล็อกหน้าจอ"
-                    )
-                    return@BiometricAuthenticatorController
-                }
-
-                val executor = ContextCompat.getMainExecutor(activity)
-                val prompt = BiometricPrompt(
-                    activity,
-                    executor,
-                    object : BiometricPrompt.AuthenticationCallback() {
-                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                            onResult(true, null)
-                        }
-
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                            onResult(false, errString.toString())
-                        }
-
-                        override fun onAuthenticationFailed() {
-                            // BiometricPrompt handles retry UI until max attempts or error callback.
-                        }
-                    }
-                )
-                val promptInfo = BiometricPrompt.PromptInfo.Builder()
-                    .setTitle(title)
-                    .setSubtitle(subtitle)
-                    .setAllowedAuthenticators(allowed)
-                    .build()
-                runCatching { prompt.authenticate(promptInfo) }.onFailure { err ->
-                    onResult(false, err.message ?: "ไม่สามารถเปิด BiometricPrompt ได้")
-                }
             } else {
-                @Suppress("DEPRECATION")
-                val canLegacyBio = biometricManager.canAuthenticate(
-                    BiometricManager.Authenticators.BIOMETRIC_WEAK
-                ) == BiometricManager.BIOMETRIC_SUCCESS
+                val keyguard = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                val hasDeviceLock = runCatching { keyguard?.isDeviceSecure == true }.getOrDefault(false)
+                val biometricManager = BiometricManager.from(activity)
 
-                val launchLegacyPin: () -> Unit = {
-                    @Suppress("DEPRECATION")
-                    val intent = keyguard?.createConfirmDeviceCredentialIntent(title, subtitle)
-                    if (intent != null) {
-                        pendingCallback = onResult
-                        runCatching { deviceCredentialLauncher.launch(intent) }.onFailure { err ->
-                            pendingCallback = null
-                            onResult(false, err.message ?: "ไม่สามารถเปิดหน้าจอยืนยัน PIN ได้")
-                        }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    val canAuth = biometricManager.canAuthenticate(allowed)
+                    if (canAuth != BiometricManager.BIOMETRIC_SUCCESS && !hasDeviceLock) {
+                        onResult(false, "อุปกรณ์ยังไม่ได้ตั้งค่าลายนิ้วมือ, Face ID หรือ PIN ล็อกหน้าจอ")
                     } else {
-                        onResult(false, "อุปกรณ์ยังไม่ได้ตั้งค่า PIN / รหัสผ่านล็อกหน้าจอ")
+                        val executor = ContextCompat.getMainExecutor(activity)
+                        val prompt = BiometricPrompt(
+                            activity,
+                            executor,
+                            object : BiometricPrompt.AuthenticationCallback() {
+                                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                                    onResult(true, null)
+                                }
+
+                                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                                    onResult(false, errString.toString())
+                                }
+                            }
+                        )
+                        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                            .setTitle(title)
+                            .setSubtitle(subtitle)
+                            .setAllowedAuthenticators(allowed)
+                            .build()
+                        runCatching { prompt.authenticate(promptInfo) }.onFailure { err ->
+                            onResult(false, err.message ?: "ไม่สามารถเปิด BiometricPrompt ได้")
+                        }
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val canLegacyBio = biometricManager.canAuthenticate(
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK
+                    ) == BiometricManager.BIOMETRIC_SUCCESS
+
+                    val launchLegacyPin: () -> Unit = {
+                        @Suppress("DEPRECATION")
+                        val intent = keyguard?.createConfirmDeviceCredentialIntent(title, subtitle)
+                        if (intent != null) {
+                            pendingCallback = onResult
+                            runCatching { deviceCredentialLauncher.launch(intent) }.onFailure { err ->
+                                pendingCallback = null
+                                onResult(false, err.message ?: "ไม่สามารถเปิดหน้าจอยืนยัน PIN ได้")
+                            }
+                        } else {
+                            onResult(false, "อุปกรณ์ยังไม่ได้ตั้งค่า PIN / รหัสผ่านล็อกหน้าจอ")
+                        }
+                    }
+
+                    if (canLegacyBio) {
+                        val executor = ContextCompat.getMainExecutor(activity)
+                        val prompt = BiometricPrompt(
+                            activity,
+                            executor,
+                            object : BiometricPrompt.AuthenticationCallback() {
+                                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                                    onResult(true, null)
+                                }
+
+                                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                                    if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON && hasDeviceLock) {
+                                        launchLegacyPin()
+                                    } else {
+                                        onResult(false, errString.toString())
+                                    }
+                                }
+                            }
+                        )
+                        @Suppress("DEPRECATION")
+                        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                            .setTitle(title)
+                            .setSubtitle(subtitle)
+                            .setNegativeButtonText(
+                                if (hasDeviceLock) "ใช้ PIN / รหัสผ่านอุปกรณ์" else "ยกเลิก"
+                            )
+                            .build()
+                        runCatching { prompt.authenticate(promptInfo) }.onFailure {
+                            if (hasDeviceLock) launchLegacyPin()
+                            else onResult(false, it.message ?: "ไม่สามารถยืนยันตัวตนได้")
+                        }
+                    } else if (hasDeviceLock) {
+                        launchLegacyPin()
+                    } else {
+                        onResult(false, "อุปกรณ์ยังไม่ได้ตั้งค่าลายนิ้วมือ, Face ID หรือ PIN ล็อกหน้าจอ")
                     }
                 }
+            }
+        }
 
-                if (canLegacyBio) {
+        val cryptoAuth: (
+            String,
+            String,
+            javax.crypto.Cipher?,
+            (Boolean, javax.crypto.Cipher?, String?) -> Unit
+        ) -> Unit = { title, subtitle, cipher, onResult ->
+            if (cipher == null || activity == null || activity.isFinishing || activity.isDestroyed) {
+                standardAuth(title, subtitle) { granted, msg -> onResult(granted, null, msg) }
+            } else {
+                val biometricManager = BiometricManager.from(activity)
+                val strongCapable = biometricManager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ==
+                    BiometricManager.BIOMETRIC_SUCCESS
+                if (!strongCapable) {
+                    standardAuth(title, subtitle) { granted, msg -> onResult(granted, null, msg) }
+                } else {
                     val executor = ContextCompat.getMainExecutor(activity)
                     val prompt = BiometricPrompt(
                         activity,
                         executor,
                         object : BiometricPrompt.AuthenticationCallback() {
                             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                                onResult(true, null)
+                                onResult(true, result.cryptoObject?.cipher, null)
                             }
 
                             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                                if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON && hasDeviceLock) {
-                                    launchLegacyPin()
+                                if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON) {
+                                    standardAuth(title, subtitle) { granted, msg -> onResult(granted, null, msg) }
                                 } else {
-                                    onResult(false, errString.toString())
+                                    onResult(false, null, errString.toString())
                                 }
                             }
                         }
                     )
-                    @Suppress("DEPRECATION")
                     val promptInfo = BiometricPrompt.PromptInfo.Builder()
                         .setTitle(title)
                         .setSubtitle(subtitle)
-                        .setNegativeButtonText(
-                            if (hasDeviceLock) "ใช้ PIN / รหัสผ่านอุปกรณ์" else "ยกเลิก"
-                        )
+                        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                        .setNegativeButtonText("ใช้ PIN / ยกเลิก")
                         .build()
-                    runCatching { prompt.authenticate(promptInfo) }.onFailure {
-                        if (hasDeviceLock) launchLegacyPin()
-                        else onResult(false, it.message ?: "ไม่สามารถยืนยันตัวตนได้")
+                    runCatching {
+                        prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
+                    }.onFailure {
+                        standardAuth(title, subtitle) { granted, msg -> onResult(granted, null, msg) }
                     }
-                } else if (hasDeviceLock) {
-                    launchLegacyPin()
-                } else {
-                    onResult(
-                        false,
-                        "อุปกรณ์ยังไม่ได้ตั้งค่าลายนิ้วมือ, Face ID หรือ PIN ล็อกหน้าจอ"
-                    )
                 }
             }
         }
+
+        BiometricAuthenticatorController(
+            launchAuth = standardAuth,
+            launchCryptoAuth = cryptoAuth
+        )
     }
 }

@@ -1620,6 +1620,60 @@ class IqOptionDirectClient(
         )
     }
 
+    suspend fun queryPersistedOrderSettlement(
+        optionId: String,
+        stake: Double,
+        fallbackEntryPrice: Double
+    ): Result<IqOptionSettlement?> = runCatching {
+        queryOptionResult(optionId, stake, fallbackEntryPrice).getOrNull()?.let {
+            return@runCatching it
+        }
+        if (!isConnected) return@runCatching null
+
+        // Fallback across restarts where in-memory digitalOrderMap is empty: inspect recent Digital history too.
+        val balId = practiceBalanceId
+        if (balId != null) {
+            val histResp = runCatching {
+                sendMessage(
+                    "portfolio.get-history-positions",
+                    JSONObject()
+                        .put("user_balance_id", balId)
+                        .put("instrument_types", JSONArray().put("digital-option"))
+                        .put("limit", 25),
+                    version = "2.0",
+                    timeoutMs = 6_000L
+                )
+            }.getOrNull()
+            val posArr = histResp?.optJSONObject("msg")?.optJSONArray("positions")
+            if (posArr != null) {
+                for (i in 0 until posArr.length()) {
+                    val pos = posArr.optJSONObject(i) ?: continue
+                    val extId = pos.opt("external_id")?.toString()
+                    val pid = pos.opt("id")?.toString()
+                    val orderIds = pos.optJSONObject("raw_event")?.optJSONArray("order_ids")?.toString().orEmpty()
+                    if (extId == optionId || pid == optionId || orderIds.contains(optionId)) {
+                        parseDigitalPositionSettlement(optionId, pos, stake, fallbackEntryPrice)?.let {
+                            refreshPracticeBalance()
+                            return@runCatching it
+                        }
+                    }
+                }
+            }
+        }
+        null
+    }
+
+    fun pingKeepAlive(): Boolean {
+        val ws = webSocket ?: return false
+        if (!isConnected) return false
+        return runCatching {
+            val frame = JSONObject()
+                .put("name", "heartbeat")
+                .put("msg", JSONObject().put("userTime", System.currentTimeMillis()))
+            ws.send(frame.toString())
+        }.getOrDefault(false)
+    }
+
     fun disconnect() {
         isConnected = false
         currentSsid = ""

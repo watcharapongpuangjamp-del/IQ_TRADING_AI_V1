@@ -3,13 +3,15 @@ package com.example.engine
 import com.example.model.BacktestReport
 import com.example.model.BacktestTradeSample
 import com.example.model.Candle
+import com.example.model.PerformanceBreakdownRow
 import com.example.model.TradeDirection
+import com.example.model.WalkForwardFoldResult
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.round
 
 /**
- * Pure-Kotlin chronological zero-look-ahead walk-forward backtester.
+ * Pure-Kotlin chronological zero-look-ahead multi-fold walk-forward backtester.
  * Evaluates strictly causal slices `ordered.subList(start, idx + 1)` and settles on `idx + expiryBars`.
  */
 object LocalBacktestEngine {
@@ -49,6 +51,7 @@ object LocalBacktestEngine {
         var losses = 0
         val equityCurve = mutableListOf(0.0)
         val trades = mutableListOf<BacktestTradeSample>()
+        val tradeIndices = mutableListOf<Int>()
 
         var idx = warmupBars
         val limitIdx = ordered.size - expiryBars - 1
@@ -105,6 +108,7 @@ object LocalBacktestEngine {
                     strategyName = activeName
                 )
             )
+            tradeIndices.add(idx)
             idx += max(1, expiryBars)
         }
 
@@ -116,6 +120,87 @@ object LocalBacktestEngine {
             else -> 0.0
         }
         val expectancy = if (totalTrades > 0) round2(equity / totalTrades) else 0.0
+
+        val foldCount = when {
+            ordered.size >= 90 -> 3
+            ordered.size >= 60 -> 2
+            else -> 1
+        }
+        val evalSpan = max(1, (limitIdx - warmupBars + 1))
+        val foldSpan = max(1, evalSpan / foldCount)
+        val walkForwardFolds = (0 until foldCount).map { f ->
+            val startBar = warmupBars + (f * foldSpan)
+            val endBar = if (f == foldCount - 1) limitIdx else min(limitIdx, startBar + foldSpan - 1)
+            val foldTrades = trades.indices
+                .filter { ti -> tradeIndices[ti] in startBar..endBar }
+                .map { trades[it] }
+            val fWins = foldTrades.count { it.status == "WON" }
+            val fTotal = foldTrades.size
+            val fNet = round2(foldTrades.sumOf { it.pnl })
+            val fGp = foldTrades.filter { it.pnl > 0 }.sumOf { it.pnl }
+            val fGl = foldTrades.filter { it.pnl < 0 }.sumOf { -it.pnl }
+            val fPf = when {
+                fGl > 1e-9 -> round3(fGp / fGl)
+                fGp > 0.0 -> round3(min(9.99, fGp))
+                else -> 0.0
+            }
+            var fEq = 0.0
+            var fPeak = 0.0
+            var fDd = 0.0
+            foldTrades.forEach { t ->
+                fEq += t.pnl
+                fPeak = max(fPeak, fEq)
+                fDd = max(fDd, round2(fPeak - fEq))
+            }
+            WalkForwardFoldResult(
+                foldIndex = f + 1,
+                trainBars = startBar,
+                testBars = max(1, endBar - startBar + 1),
+                trades = fTotal,
+                wins = fWins,
+                winRatePct = if (fTotal > 0) round2((fWins.toDouble() / fTotal) * 100.0) else 0.0,
+                netPnl = fNet,
+                profitFactor = fPf,
+                maxDrawdown = fDd
+            )
+        }
+
+        val regimeBreakdown = trades
+            .groupBy { it.marketRegime }
+            .map { (regime, rows) ->
+                val rWins = rows.count { it.status == "WON" }
+                val rTotal = rows.size
+                val rLosses = rTotal - rWins
+                val rGp = rows.filter { it.pnl > 0 }.sumOf { it.pnl }
+                val rGl = rows.filter { it.pnl < 0 }.sumOf { -it.pnl }
+                val rPf = when {
+                    rGl > 1e-9 -> round3(rGp / rGl)
+                    rGp > 0.0 -> round3(min(9.99, rGp))
+                    else -> 0.0
+                }
+                PerformanceBreakdownRow(
+                    label = regime,
+                    totalTrades = rTotal,
+                    wins = rWins,
+                    losses = rLosses,
+                    winRatePct = if (rTotal > 0) round2((rWins.toDouble() / rTotal) * 100.0) else 0.0,
+                    netPnl = round2(rows.sumOf { it.pnl }),
+                    profitFactor = rPf
+                )
+            }
+            .sortedByDescending { it.netPnl }
+
+        val positiveFolds = walkForwardFolds.count { it.trades == 0 || it.netPnl >= 0.0 }
+        val outOfSamplePassed = totalTrades >= 3 &&
+            (profitFactor >= 1.02 || equity >= 0.0) &&
+            maxDd <= max(effectiveStake * 10.0, 300.0) &&
+            positiveFolds >= max(1, foldCount / 2)
+
+        val validationSummary = buildString {
+            append("WF ${foldCount}-Fold: $positiveFolds/$foldCount folds >= 0")
+            append(" • WinRate $winRatePct% • PF $profitFactor • MaxDD $${round2(maxDd)}")
+            append(if (outOfSamplePassed) " [PASSED]" else " [BLOCKED]")
+        }
 
         return Result.success(
             BacktestReport(
@@ -136,7 +221,11 @@ object LocalBacktestEngine {
                 expectancy = expectancy,
                 equityCurve = equityCurve.takeLast(80),
                 simulatedTrades = trades.takeLast(40),
-                sourceLabel = "Local Walk-Forward SQLite"
+                sourceLabel = "Local Walk-Forward SQLite",
+                walkForwardFolds = walkForwardFolds,
+                outOfSamplePassed = outOfSamplePassed,
+                regimeBreakdown = regimeBreakdown,
+                validationSummary = validationSummary
             )
         )
     }

@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.engine.LocalStrategySelectorEngine
+import com.example.model.AutoBacktestGateStatus
 import com.example.model.BacktestReport
 import com.example.model.SUPPORTED_INSTRUMENTS
 import com.example.model.Timeframe
@@ -59,6 +60,7 @@ fun BacktestLabPanel(
     report: BacktestReport?,
     isBusy: Boolean,
     onRunBacktest: (instrument: String, timeframe: Timeframe, strategyId: String, stakeAmount: Double) -> Unit,
+    autoBacktestGate: AutoBacktestGateStatus? = null,
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -233,6 +235,53 @@ fun BacktestLabPanel(
             }
         }
 
+        if (autoBacktestGate != null) {
+            val gateColor = if (autoBacktestGate.passed) tradingColors.bullish else tradingColors.warning
+            Surface(
+                color = tradingColors.surfaceElevated,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, gateColor.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("auto_backtest_gate_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Auto Walk-Forward Live Gate (${autoBacktestGate.instrument})",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Surface(
+                            color = gateColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = if (autoBacktestGate.passed) "PASSED" else "BLOCKED",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = gateColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = autoBacktestGate.summaryReason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         if (report != null) {
             BacktestResultsCard(report = report)
         }
@@ -335,6 +384,106 @@ private fun BacktestResultsCard(report: BacktestReport) {
                             color = netColor,
                             style = Stroke(width = 4f, cap = StrokeCap.Round)
                         )
+                    }
+                }
+            }
+
+            if (report.validationSummary.isNotBlank()) {
+                val gateColor = if (report.outOfSamplePassed) tradingColors.bullish else tradingColors.warning
+                Surface(
+                    color = gateColor.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, gateColor.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = report.validationSummary,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = gateColor,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            if (report.walkForwardFolds.isNotEmpty()) {
+                Text(
+                    text = "Walk-Forward Out-of-Sample Folds (${report.walkForwardFolds.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    report.walkForwardFolds.forEach { fold ->
+                        val foldCol = if (fold.netPnl >= 0) tradingColors.bullish else tradingColors.bearish
+                        Surface(
+                            color = tradingColors.surfaceCanvas,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, tradingColors.cardBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Fold #${fold.foldIndex} • Train ${fold.trainBars} / Test ${fold.testBars} bars",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "${fold.trades} ไม้ • Win ${String.format("%.1f%%", fold.winRatePct)} • PF ${String.format("%.2f", fold.profitFactor)} • DD $${String.format("%.0f", fold.maxDrawdown)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = "${if (fold.netPnl >= 0) "+" else "-"}$${String.format("%.2f", abs(fold.netPnl))}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = foldCol,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (report.regimeBreakdown.isNotEmpty()) {
+                Text(
+                    text = "ประสิทธิภาพแยกตาม Market Regime",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    report.regimeBreakdown.take(6).forEach { row ->
+                        val rCol = if (row.netPnl >= 0) tradingColors.bullish else tradingColors.bearish
+                        Surface(
+                            color = tradingColors.surfaceCanvas,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, tradingColors.cardBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "${row.label} (${row.totalTrades} ไม้ • Win ${String.format("%.0f%%", row.winRatePct)})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "${if (row.netPnl >= 0) "+" else "-"}$${String.format("%.2f", abs(row.netPnl))}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = rCol,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
                     }
                 }
             }

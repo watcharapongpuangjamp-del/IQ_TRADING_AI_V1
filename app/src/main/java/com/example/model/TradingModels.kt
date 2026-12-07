@@ -631,6 +631,18 @@ data class BacktestTradeSample(
     val strategyName: String
 )
 
+data class WalkForwardFoldResult(
+    val foldIndex: Int,
+    val trainBars: Int,
+    val testBars: Int,
+    val trades: Int,
+    val wins: Int,
+    val winRatePct: Double,
+    val netPnl: Double,
+    val profitFactor: Double,
+    val maxDrawdown: Double
+)
+
 data class BacktestReport(
     val instrument: String,
     val timeframe: String,
@@ -649,7 +661,11 @@ data class BacktestReport(
     val expectancy: Double,
     val equityCurve: List<Double>,
     val simulatedTrades: List<BacktestTradeSample>,
-    val sourceLabel: String = "Local Walk-Forward"
+    val sourceLabel: String = "Local Walk-Forward",
+    val walkForwardFolds: List<WalkForwardFoldResult> = emptyList(),
+    val outOfSamplePassed: Boolean = true,
+    val regimeBreakdown: List<PerformanceBreakdownRow> = emptyList(),
+    val validationSummary: String = ""
 )
 
 enum class DiagnosticCheckStatus(val label: String) {
@@ -861,6 +877,14 @@ enum class SecurityRiskLevel(val labelTh: String) {
     HIGH_RISK("ตรวจพบสิทธิ์ Root")
 }
 
+enum class PlayIntegrityVerdictStatus(val labelTh: String) {
+    VERIFIED_PLAY("Play Integrity ยืนยันอุปกรณ์ปลอดภัย"),
+    UNLINKED_OR_SIDELOAD("Sideload / ยังไม่ผูก Play Console"),
+    FAILED_INTEGRITY("ไม่ผ่าน Play Integrity Check"),
+    UNAVAILABLE_OFFLINE("รอเชื่อมต่อเน็ตเพื่อเช็ค Play Integrity"),
+    NOT_CHECKED("ยังไม่ได้ตรวจสอบ")
+}
+
 data class DeviceSecurityReport(
     val isRooted: Boolean = false,
     val rootIndicators: List<String> = emptyList(),
@@ -876,7 +900,13 @@ data class DeviceSecurityReport(
     val keystoreHardwareReady: Boolean = true,
     val securityRiskLevel: SecurityRiskLevel = SecurityRiskLevel.SECURE,
     val summaryMessage: String = "อุปกรณ์ปลอดภัย พร้อมเข้ารหัส Keystore AES-256",
-    val checkedAtMillis: Long = System.currentTimeMillis()
+    val checkedAtMillis: Long = System.currentTimeMillis(),
+    val apkSignatureSha256: String = "",
+    val isApkTampered: Boolean = false,
+    val tamperIndicators: List<String> = emptyList(),
+    val playIntegrityStatus: PlayIntegrityVerdictStatus = PlayIntegrityVerdictStatus.NOT_CHECKED,
+    val playIntegrityDetail: String = "ยังไม่ได้เรียก Play Integrity API",
+    val cryptoObjectBound: Boolean = false
 )
 
 data class SavedCredentialSummary(
@@ -900,5 +930,86 @@ data class SecurityVaultPreferences(
     val biometricAppLockEnabled: Boolean = false,
     val biometricAutofillEnabled: Boolean = true,
     val blockLiveOnRootedDevice: Boolean = true,
-    val warnOnDeveloperMode: Boolean = true
+    val warnOnDeveloperMode: Boolean = true,
+    val requireHardwareCryptoBiometric: Boolean = false,
+    val playIntegrityCloudProjectNumber: String = ""
+)
+
+data class LocalMlCalibrationState(
+    val modelId: String,
+    val sampleCount: Int = 0,
+    val plattSlope: Double = 0.62,
+    val plattIntercept: Double = 0.0,
+    val outOfSampleAccuracy: Double = 0.58,
+    val brierScore: Double = 0.24,
+    val expectedCalibrationError: Double = 0.05,
+    val baselineWinRate: Double = 0.55,
+    val liveWinRate: Double = 0.55,
+    val driftStatus: DriftStatus = DriftStatus.HEALTHY,
+    val driftScore: Double = 0.0,
+    val driftNotes: String = "ใช้ค่าเริ่มต้น — รอผลเทรดปิดบัญชีอย่างน้อย 8 ไม้เพื่อคาลิเบรต",
+    val featureWeights: Map<String, Double> = emptyMap(),
+    val lastCalibratedAtMillis: Long = 0L
+)
+
+data class AutoBacktestGateStatus(
+    val passed: Boolean = false,
+    val strategyId: String = "regime_adaptive",
+    val instrument: String = "EUR/USD",
+    val timeframe: String = "1m",
+    val outOfSampleWinRatePct: Double = 0.0,
+    val profitFactor: Double = 0.0,
+    val maxDrawdown: Double = 0.0,
+    val foldCount: Int = 0,
+    val summaryReason: String = "ยังไม่ได้รัน Walk-Forward Validation",
+    val evaluatedAtMillis: Long = 0L
+)
+
+data class LocalOrderLedgerEntry(
+    val orderId: String,
+    val userId: String,
+    val idempotencyKey: String,
+    val correlationId: String,
+    val brokerOrderId: String? = null,
+    val instrument: String,
+    val timeframe: String,
+    val direction: String,
+    val amount: Double,
+    val executionMode: ExecutionMode = ExecutionMode.SIMULATION,
+    val executionSource: ExecutionSource = ExecutionSource.MANUAL,
+    val lifecycleState: OrderLifecycleState = OrderLifecycleState.CREATED,
+    val entryPrice: Double = 0.0,
+    val exitPrice: Double = 0.0,
+    val pnl: Double = 0.0,
+    val expiresAtMillis: Long = 0L,
+    val retryCount: Int = 0,
+    val lastError: String? = null,
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
+enum class BackupImportStrategy(val labelTh: String) {
+    MERGE_KEEP_EXISTING("ผสานข้อมูลใหม่ (ไม่ทับของเดิม)"),
+    REPLACE_ALL("เขียนทับโปรไฟล์และรายการที่ซ้ำ")
+}
+
+data class BackupExportMetadata(
+    val formatVersion: Int = 1,
+    val dbVersion: Int = 7,
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    val userId: String = "local_trader",
+    val profileName: String = "Local Trader",
+    val tradeCount: Int = 0,
+    val strategyCount: Int = 0,
+    val candleCount: Int = 0,
+    val dailySummaryCount: Int = 0,
+    val calibrationCount: Int = 0,
+    val orderLedgerCount: Int = 0,
+    val includesCredentials: Boolean = false
+)
+
+data class BackupRestorePreview(
+    val metadata: BackupExportMetadata,
+    val encryptedValid: Boolean = true,
+    val summaryMessage: String = ""
 )
