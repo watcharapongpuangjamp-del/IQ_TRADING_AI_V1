@@ -52,13 +52,16 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.connectivity.NetworkConnectivityMonitor
 import com.example.data.local.TradingDatabase
 import com.example.data.remote.BackendConnectorClient
 import com.example.data.remote.TelegramNotifier
 import com.example.data.repository.LocalTradingRepository
 import com.example.model.RiskPolicy
 import com.example.model.StrategyConfig
+import com.example.security.DeviceSecurityInspector
 import com.example.security.SecureCredentialVault
+import com.example.ui.components.AppBiometricLockScreen
 import com.example.ui.notifications.TradingNotificationHelper
 import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.PnLDashboardScreen
@@ -136,7 +139,9 @@ fun AppNavigation(localUserId: String = "local_trader") {
                     notificationHelper = TradingNotificationHelper(app),
                     currentUserId = localUserId,
                     userDisplayName = "Local Trader",
-                    userEmail = null
+                    userEmail = null,
+                    networkMonitor = NetworkConnectivityMonitor(app),
+                    securityInspector = DeviceSecurityInspector(app)
                 )
             }
         }
@@ -144,6 +149,11 @@ fun AppNavigation(localUserId: String = "local_trader") {
 
     val practiceSession by viewModel.practiceSession.collectAsStateWithLifecycle()
     val integrationSettings by viewModel.integrationSettings.collectAsStateWithLifecycle()
+    val internetStatus by viewModel.internetStatus.collectAsStateWithLifecycle()
+    val deviceSecurity by viewModel.deviceSecurityReport.collectAsStateWithLifecycle()
+    val vaultSecurityPrefs by viewModel.vaultSecurityPrefs.collectAsStateWithLifecycle()
+    val savedCredentials by viewModel.savedCredentials.collectAsStateWithLifecycle()
+    val isAppUnlocked by viewModel.isAppUnlocked.collectAsStateWithLifecycle()
     val isAuthBusy by viewModel.isAuthBusy.collectAsStateWithLifecycle()
     val authError by viewModel.authError.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
@@ -158,30 +168,51 @@ fun AppNavigation(localUserId: String = "local_trader") {
         }
     }
 
-    AnimatedContent(targetState = practiceSession.isAuthenticated, label = "practice_auth_gate") { authenticated ->
-        if (!authenticated) {
-            Scaffold(
-                containerColor = LocalTradingColors.current.surfaceCanvas,
-                contentWindowInsets = WindowInsets.safeDrawing,
-                snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
-            ) { padding ->
-                AuthScreen(
-                    practiceSession = practiceSession,
-                    integrationSettings = integrationSettings,
-                    isAuthBusy = isAuthBusy,
-                    authError = authError,
-                    onClearAuthError = viewModel::clearAuthError,
-                    onSignInPractice = viewModel::signInPracticeAccount,
-                    onQuickEnterPracticeDemo = viewModel::quickEnterStandalonePractice,
-                    modifier = Modifier.padding(padding)
+    val requireBiometricGate = vaultSecurityPrefs.biometricAppLockEnabled && !isAppUnlocked
+
+    if (requireBiometricGate) {
+        AppBiometricLockScreen(
+            deviceSecurity = deviceSecurity,
+            onUnlockSuccess = { viewModel.markAppUnlocked(true) },
+            onBypassWhenUnavailable = {
+                viewModel.updateSecurityVaultPrefs(
+                    vaultSecurityPrefs.copy(biometricAppLockEnabled = false)
+                )
+                viewModel.markAppUnlocked(true)
+            }
+        )
+    } else {
+        AnimatedContent(targetState = practiceSession.isAuthenticated, label = "practice_auth_gate") { authenticated ->
+            if (!authenticated) {
+                Scaffold(
+                    containerColor = LocalTradingColors.current.surfaceCanvas,
+                    contentWindowInsets = WindowInsets.safeDrawing,
+                    snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+                ) { padding ->
+                    AuthScreen(
+                        practiceSession = practiceSession,
+                        integrationSettings = integrationSettings,
+                        isAuthBusy = isAuthBusy,
+                        authError = authError,
+                        onClearAuthError = viewModel::clearAuthError,
+                        onSignInPractice = viewModel::signInPracticeAccount,
+                        onQuickEnterPracticeDemo = viewModel::quickEnterStandalonePractice,
+                        internetStatus = internetStatus,
+                        deviceSecurity = deviceSecurity,
+                        savedCredentials = savedCredentials,
+                        vaultSecurityPrefs = vaultSecurityPrefs,
+                        onUnlockSavedCredential = viewModel::unlockVaultCredential,
+                        onRefreshStatus = { viewModel.refreshDeviceAndNetworkStatus(true) },
+                        modifier = Modifier.padding(padding)
+                    )
+                }
+            } else {
+                LocalTradingShell(
+                    currentUserId = localUserId,
+                    viewModel = viewModel,
+                    snackbarHostState = snackbarHostState
                 )
             }
-        } else {
-            LocalTradingShell(
-                currentUserId = localUserId,
-                viewModel = viewModel,
-                snackbarHostState = snackbarHostState
-            )
         }
     }
 }
@@ -223,6 +254,10 @@ private fun LocalTradingShell(
     val brokerDryRunReport by viewModel.brokerDryRunReport.collectAsStateWithLifecycle()
     val isDryRunBusy by viewModel.isDryRunBusy.collectAsStateWithLifecycle()
     val liveReadinessReport by viewModel.liveReadinessReport.collectAsStateWithLifecycle()
+    val internetStatus by viewModel.internetStatus.collectAsStateWithLifecycle()
+    val deviceSecurity by viewModel.deviceSecurityReport.collectAsStateWithLifecycle()
+    val vaultSecurityPrefs by viewModel.vaultSecurityPrefs.collectAsStateWithLifecycle()
+    val savedCredentials by viewModel.savedCredentials.collectAsStateWithLifecycle()
 
     val userProfile = (profileState as? LocalUiState.Success)?.data
     val strategies = (strategiesState as? LocalUiState.Success)?.data.orEmpty()
@@ -371,7 +406,10 @@ private fun LocalTradingShell(
                                     viewModel.setAnalyticsModeFilter("SIMULATION")
                                     viewModel.setAnalyticsOriginFilter("AUTO_PRACTICE")
                                     navigateTo(NavRoutes.PNL)
-                                }
+                                },
+                                internetStatus = internetStatus,
+                                deviceSecurity = deviceSecurity,
+                                onRefreshNetworkSecurity = { viewModel.refreshDeviceAndNetworkStatus(true) }
                             )
                         }
                         composable(NavRoutes.STRATEGY) {
@@ -447,7 +485,19 @@ private fun LocalTradingShell(
                                 onSignInPractice = viewModel::signInPracticeAccount,
                                 onTestPracticeConnection = viewModel::testPracticeConnection,
                                 onSyncPracticeBalance = viewModel::syncPracticeBalance,
-                                onSignOutPractice = viewModel::signOutPracticeAccount
+                                onSignOutPractice = viewModel::signOutPracticeAccount,
+                                internetStatus = internetStatus,
+                                deviceSecurity = deviceSecurity,
+                                vaultSecurityPrefs = vaultSecurityPrefs,
+                                savedCredentials = savedCredentials,
+                                onRefreshDeviceAndNetworkStatus = { viewModel.refreshDeviceAndNetworkStatus(true) },
+                                onUpdateSecurityVaultPrefs = viewModel::updateSecurityVaultPrefs,
+                                onSaveVaultCredential = { label, user, pass, mode ->
+                                    viewModel.saveVaultCredential(label, user, pass, mode)
+                                },
+                                onUnlockVaultCredential = viewModel::unlockVaultCredential,
+                                onDeleteVaultCredential = viewModel::deleteVaultCredential,
+                                onSecurityFeedback = viewModel::notifyMessage
                             )
                         }
                     }

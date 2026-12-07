@@ -1747,6 +1747,115 @@ class TradingEnginesUnitTest {
         val autoRegimeLoaded = repo.observeAutoTradesByRegime("u_origin", "STRONG_TREND").first()
         assertEquals(1, autoRegimeLoaded.size)
     }
+
+    @Test
+    fun deviceSecurityInspector_rootAndDeveloperMode_integrationWithLiveGateAndDiagnostics() {
+        val clean = com.example.security.DeviceSecurityInspector.evaluateSignals(
+            rootIndicators = emptyList(),
+            isDeveloperModeEnabled = false,
+            isAdbEnabled = false,
+            isWirelessAdbEnabled = false,
+            isDebuggerAttached = false,
+            developerIndicators = emptyList(),
+            isEmulator = false,
+            biometricCapability = com.example.model.BiometricCapabilityStatus.AVAILABLE_STRONG_AND_CREDENTIAL,
+            hasDeviceScreenLock = true,
+            keystoreHardwareReady = true
+        )
+        assertFalse(clean.isRooted)
+        assertEquals(com.example.model.SecurityRiskLevel.SECURE, clean.securityRiskLevel)
+
+        val devAdvisory = com.example.security.DeviceSecurityInspector.evaluateSignals(
+            rootIndicators = emptyList(),
+            isDeveloperModeEnabled = true,
+            isAdbEnabled = true,
+            isWirelessAdbEnabled = false,
+            isDebuggerAttached = false,
+            developerIndicators = listOf("เปิดโหมดนักพัฒนา (Developer Options)", "เปิด USB Debugging (ADB)"),
+            isEmulator = false,
+            biometricCapability = com.example.model.BiometricCapabilityStatus.AVAILABLE_PIN_OR_PATTERN_ONLY,
+            hasDeviceScreenLock = true,
+            keystoreHardwareReady = true
+        )
+        assertFalse(devAdvisory.isRooted)
+        assertEquals(com.example.model.SecurityRiskLevel.ADVISORY, devAdvisory.securityRiskLevel)
+
+        val rooted = com.example.security.DeviceSecurityInspector.evaluateSignals(
+            rootIndicators = listOf("พบไฟล์ root/su: /system/bin/su"),
+            isDeveloperModeEnabled = true,
+            isAdbEnabled = true,
+            isWirelessAdbEnabled = false,
+            isDebuggerAttached = false,
+            developerIndicators = listOf("เปิดโหมดนักพัฒนา (Developer Options)"),
+            isEmulator = false,
+            biometricCapability = com.example.model.BiometricCapabilityStatus.AVAILABLE_STRONG_AND_CREDENTIAL,
+            hasDeviceScreenLock = true,
+            keystoreHardwareReady = true
+        )
+        assertTrue(rooted.isRooted)
+        assertEquals(com.example.model.SecurityRiskLevel.HIGH_RISK, rooted.securityRiskLevel)
+
+        val readyBackend = com.example.model.BackendHealthState(
+            connected = true,
+            liveAuthorized = true,
+            connectorName = "iq_broker",
+            supportedCapabilities = listOf("SIMULATION", "LIVE_ORDERS")
+        )
+        val readySettings = com.example.model.IntegrationSettings(
+            backendBaseUrl = "https://api.iqtrading.example",
+            hasBackendToken = true
+        )
+        val dqValid = com.example.model.DataQualitySummary(valid = true, reason = "OK", candleCount = 120)
+        val policy = RiskPolicy(maxTradeAmount = 50.0, maxDailyLoss = 100.0, maxPortfolioExposure = 200.0)
+
+        val liveBlockedByRoot = com.example.engine.LiveReadinessEvaluator.evaluateLocal(
+            backendHealth = readyBackend,
+            riskPolicy = policy,
+            settings = readySettings,
+            dataQuality = dqValid,
+            unresolvedOrdersCount = 0,
+            currentMode = ExecutionMode.SIMULATION,
+            ownerConfirmed = true,
+            deviceSecurity = rooted,
+            blockLiveOnRooted = true
+        )
+        assertFalse(liveBlockedByRoot.prerequisitesReady)
+        assertFalse(liveBlockedByRoot.overallReady)
+        assertFalse(liveBlockedByRoot.gates.first { it.gateId == "auth_and_vault_valid" }.passed)
+
+        val sim = MarketSimulationEngine()
+        val offlineDiag = com.example.engine.SystemDiagnosticsRunner.runLocalDiagnostics(
+            dbStats = com.example.model.LocalDatabaseStats(totalTrades = 1, totalCachedCandles = 80, totalStrategies = 1),
+            candles = sim.generateInitialCandles("EUR/USD", 60, 80),
+            dataQuality = dqValid,
+            riskPolicy = policy,
+            backendHealth = readyBackend,
+            wsState = com.example.model.WebSocketConnectionState(),
+            settings = readySettings,
+            activeMlModel = null,
+            unresolvedOrdersCount = 0,
+            currentMode = ExecutionMode.SIMULATION,
+            vaultRoundTripOk = true,
+            internetStatus = com.example.model.InternetConnectionStatus(
+                isConnected = false,
+                isValidated = false,
+                transportType = com.example.model.NetworkTransportType.NONE,
+                labelTh = "ออฟไลน์",
+                detailTh = "ไม่มีอินเทอร์เน็ต"
+            ),
+            deviceSecurity = rooted,
+            blockLiveOnRooted = true
+        )
+        assertEquals(
+            com.example.model.DiagnosticCheckStatus.WARN,
+            offlineDiag.checks.first { it.checkId == "internet_connectivity" }.status
+        )
+        assertEquals(
+            com.example.model.DiagnosticCheckStatus.FAIL,
+            offlineDiag.checks.first { it.checkId == "device_integrity" }.status
+        )
+        assertEquals(com.example.model.DiagnosticCheckStatus.FAIL, offlineDiag.overallStatus)
+    }
 }
 
 private class InMemoryTradingDao : com.example.data.local.TradingDao {

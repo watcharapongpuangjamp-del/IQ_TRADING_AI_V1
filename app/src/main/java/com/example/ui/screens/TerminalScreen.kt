@@ -57,9 +57,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.engine.LocalMlModelEngine
 import com.example.model.AutoTradeGuardStatus
+import com.example.model.DeviceSecurityReport
 import com.example.model.DriftStatus
 import com.example.model.ExecutionMode
 import com.example.model.ExecutionStage
+import com.example.model.InternetConnectionStatus
 import com.example.model.MlModelOrigin
 import com.example.model.PerformanceAnalyticsReport
 import com.example.model.RiskPolicy
@@ -72,6 +74,7 @@ import com.example.model.TradingInvestmentMode
 import com.example.model.TradeDirection
 import com.example.model.UserProfile
 import com.example.ui.components.CandlestickChartPanel
+import com.example.ui.components.CompactStatusStrip
 import com.example.ui.components.MultiTimeframeIntelligenceCard
 import com.example.ui.components.SimulatorReplayBarCard
 import com.example.ui.components.TerminalAutoTradeTelemetryCard
@@ -107,6 +110,9 @@ fun TerminalScreen(
     onClearTerminalConsole: () -> Unit = {},
     performanceReport: PerformanceAnalyticsReport = PerformanceAnalyticsReport(),
     onOpenAutoTradeAnalytics: () -> Unit = {},
+    internetStatus: InternetConnectionStatus = InternetConnectionStatus(),
+    deviceSecurity: DeviceSecurityReport = DeviceSecurityReport(),
+    onRefreshNetworkSecurity: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -164,6 +170,15 @@ fun TerminalScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // 0. Live Internet Connection & Device Integrity Strip
+        item {
+            CompactStatusStrip(
+                internetStatus = internetStatus,
+                deviceSecurity = deviceSecurity,
+                onRefreshStatus = onRefreshNetworkSecurity
+            )
+        }
+
         // 1. Top Terminal Status & Emergency Kill Switch
         item {
             Surface(

@@ -3,14 +3,17 @@ package com.example.engine
 import com.example.model.BackendHealthState
 import com.example.model.Candle
 import com.example.model.DataQualitySummary
+import com.example.model.DeviceSecurityReport
 import com.example.model.DiagnosticCheckItem
 import com.example.model.DiagnosticCheckStatus
 import com.example.model.DriftStatus
 import com.example.model.ExecutionMode
 import com.example.model.IntegrationSettings
+import com.example.model.InternetConnectionStatus
 import com.example.model.LocalDatabaseStats
 import com.example.model.MlModelSummary
 import com.example.model.RiskPolicy
+import com.example.model.SecurityRiskLevel
 import com.example.model.SystemDiagnosticsReport
 import com.example.model.TradeDirection
 import com.example.model.WebSocketConnectionState
@@ -32,7 +35,10 @@ object SystemDiagnosticsRunner {
         activeMlModel: MlModelSummary?,
         unresolvedOrdersCount: Int,
         currentMode: ExecutionMode,
-        vaultRoundTripOk: Boolean = true
+        vaultRoundTripOk: Boolean = true,
+        internetStatus: InternetConnectionStatus = InternetConnectionStatus(),
+        deviceSecurity: DeviceSecurityReport = DeviceSecurityReport(),
+        blockLiveOnRooted: Boolean = true
     ): SystemDiagnosticsReport {
         val checks = mutableListOf<DiagnosticCheckItem>()
 
@@ -160,6 +166,32 @@ object SystemDiagnosticsRunner {
         }
         checks += driftCheck
 
+        // 7. Internet Connectivity Status
+        val netStatus = when {
+            !internetStatus.isConnected -> DiagnosticCheckStatus.WARN
+            !internetStatus.isValidated -> DiagnosticCheckStatus.WARN
+            else -> DiagnosticCheckStatus.PASS
+        }
+        checks += DiagnosticCheckItem(
+            checkId = "internet_connectivity",
+            title = "Internet Connectivity",
+            status = netStatus,
+            detail = "${internetStatus.labelTh} (${internetStatus.transportType.labelTh}) — ${internetStatus.detailTh}"
+        )
+
+        // 8. Device Integrity (Root, Developer Mode, USB Debugging, Biometric/Keystore)
+        val devCheckStatus = when (deviceSecurity.securityRiskLevel) {
+            SecurityRiskLevel.HIGH_RISK -> DiagnosticCheckStatus.FAIL
+            SecurityRiskLevel.ADVISORY -> DiagnosticCheckStatus.WARN
+            SecurityRiskLevel.SECURE -> DiagnosticCheckStatus.PASS
+        }
+        checks += DiagnosticCheckItem(
+            checkId = "device_integrity",
+            title = "Device Integrity & Root Guard",
+            status = devCheckStatus,
+            detail = "${deviceSecurity.summaryMessage} • ${deviceSecurity.biometricSummaryTh}"
+        )
+
         val readiness = LiveReadinessEvaluator.evaluateLocal(
             backendHealth = backendHealth,
             riskPolicy = riskPolicy,
@@ -167,7 +199,9 @@ object SystemDiagnosticsRunner {
             dataQuality = dataQuality,
             unresolvedOrdersCount = unresolvedOrdersCount,
             currentMode = currentMode,
-            ownerConfirmed = currentMode == ExecutionMode.LIVE
+            ownerConfirmed = currentMode == ExecutionMode.LIVE,
+            deviceSecurity = deviceSecurity,
+            blockLiveOnRooted = blockLiveOnRooted
         )
 
         val overall = when {

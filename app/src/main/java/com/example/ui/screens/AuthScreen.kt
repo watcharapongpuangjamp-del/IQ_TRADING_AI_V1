@@ -26,11 +26,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -44,6 +46,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,9 +61,17 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.model.DeviceSecurityReport
 import com.example.model.IntegrationSettings
+import com.example.model.InternetConnectionStatus
 import com.example.model.PracticeConnectionMode
 import com.example.model.PracticeSessionState
+import com.example.model.SavedCredentialSummary
+import com.example.model.SecurityRiskLevel
+import com.example.model.SecurityVaultPreferences
+import com.example.model.UnlockedCredentialSecret
+import com.example.security.rememberBiometricAuthenticator
+import com.example.ui.components.CompactStatusStrip
 import com.example.ui.theme.LocalTradingColors
 
 @Composable
@@ -82,6 +93,12 @@ fun AuthScreen(
         otpCode: String
     ) -> Unit,
     onQuickEnterPracticeDemo: () -> Unit,
+    internetStatus: InternetConnectionStatus = InternetConnectionStatus(),
+    deviceSecurity: DeviceSecurityReport = DeviceSecurityReport(),
+    savedCredentials: List<SavedCredentialSummary> = emptyList(),
+    vaultSecurityPrefs: SecurityVaultPreferences = SecurityVaultPreferences(),
+    onUnlockSavedCredential: (String) -> UnlockedCredentialSecret? = { null },
+    onRefreshStatus: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -110,6 +127,83 @@ fun AuthScreen(
     var backendTokenInput by remember { mutableStateOf("") }
     var rememberSession by remember(practiceSession.rememberSession) {
         mutableStateOf(practiceSession.rememberSession)
+    }
+    var showCredentialPicker by remember { mutableStateOf(false) }
+    var vaultFeedback by remember { mutableStateOf<String?>(null) }
+    val biometricAuth = rememberBiometricAuthenticator()
+
+    val unlockAndFill: (SavedCredentialSummary) -> Unit = { summary ->
+        val requireBio = vaultSecurityPrefs.biometricAutofillEnabled &&
+            deviceSecurity.biometricCapability.canAuthenticate
+        if (requireBio) {
+            biometricAuth.authenticate(
+                title = "ปลดล็อกบัญชี '${summary.label}'",
+                subtitle = "ใช้ลายนิ้วมือ, Face ID หรือ PIN อุปกรณ์เพื่อกรอกอัตโนมัติ"
+            ) { granted, err ->
+                if (granted) {
+                    val unlocked = onUnlockSavedCredential(summary.id)
+                    if (unlocked != null) {
+                        emailInput = unlocked.username
+                        passwordInput = unlocked.password
+                        connectionMode = unlocked.connectionMode
+                        vaultFeedback = "ปลดล็อกและกรอกบัญชี '${unlocked.label}' แล้ว"
+                        onClearAuthError()
+                    } else {
+                        vaultFeedback = "ไม่พบข้อมูลที่เข้ารหัสสำหรับบัญชีนี้"
+                    }
+                } else if (!err.isNullOrBlank()) {
+                    vaultFeedback = err
+                }
+            }
+        } else {
+            val unlocked = onUnlockSavedCredential(summary.id)
+            if (unlocked != null) {
+                emailInput = unlocked.username
+                passwordInput = unlocked.password
+                connectionMode = unlocked.connectionMode
+                vaultFeedback = "กรอกบัญชี '${unlocked.label}' จาก Keystore Vault แล้ว"
+                onClearAuthError()
+            }
+        }
+    }
+
+    if (showCredentialPicker) {
+        AlertDialog(
+            onDismissRequest = { showCredentialPicker = false },
+            title = { Text("เลือกบัญชีที่บันทึกไว้ (Keystore AES-256)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    savedCredentials.forEach { item ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, tradingColors.cardBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showCredentialPicker = false
+                                    unlockAndFill(item)
+                                }
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(item.label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "${item.usernameMasked} • ${item.connectionMode.label}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showCredentialPicker = false }) { Text("ปิด") }
+            },
+            containerColor = tradingColors.surfaceElevated,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            textContentColor = MaterialTheme.colorScheme.onSurface
+        )
     }
 
     Box(
@@ -217,6 +311,36 @@ fun AuthScreen(
                 }
             }
 
+            CompactStatusStrip(
+                internetStatus = internetStatus,
+                deviceSecurity = deviceSecurity,
+                onRefreshStatus = onRefreshStatus
+            )
+
+            val showSecBanner = deviceSecurity.isRooted ||
+                (vaultSecurityPrefs.warnOnDeveloperMode && deviceSecurity.securityRiskLevel != SecurityRiskLevel.SECURE)
+            if (showSecBanner) {
+                val isHigh = deviceSecurity.isRooted
+                Surface(
+                    color = if (isHigh) tradingColors.bearishContainer else tradingColors.warningContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        (if (isHigh) tradingColors.bearish else tradingColors.warning).copy(alpha = 0.65f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("auth_device_security_warning")
+                ) {
+                    Text(
+                        text = deviceSecurity.summaryMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isHigh) tradingColors.bearish else tradingColors.warning,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+
             // Connection Mode & Credential Sign-In Card
             Surface(
                 color = tradingColors.surfaceElevated,
@@ -314,6 +438,42 @@ fun AuthScreen(
                             tradingColors.bullish
                         }
                     )
+
+                    if (savedCredentials.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = {
+                                if (savedCredentials.size == 1) unlockAndFill(savedCredentials.first())
+                                else showCredentialPicker = true
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, tradingColors.cyan.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("auth_biometric_autofill_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Fingerprint,
+                                contentDescription = null,
+                                tint = tradingColors.cyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "ปลดล็อก & กรอกรหัสผ่านที่บันทึก (${savedCredentials.size})",
+                                color = tradingColors.cyan,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    if (!vaultFeedback.isNullOrBlank()) {
+                        Text(
+                            text = vaultFeedback.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tradingColors.cyan
+                        )
+                    }
 
                     OutlinedTextField(
                         value = emailInput,

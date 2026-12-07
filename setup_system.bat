@@ -13,6 +13,7 @@ rem ============================================================================
 
 set "NO_PAUSE=0"
 if /i "%~1"=="--no-pause" set "NO_PAUSE=1"
+cd /d "%~dp0"
 
 echo ======================================================================
 echo  IQ Trading AI - Windows System Setup and Dependency Inspector

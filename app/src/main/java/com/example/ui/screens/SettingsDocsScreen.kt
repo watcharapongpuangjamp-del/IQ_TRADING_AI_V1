@@ -65,16 +65,22 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.model.BackendHealthState
 import com.example.model.BrokerDryRunReport
+import com.example.model.DeviceSecurityReport
 import com.example.model.ExecutionMode
 import com.example.model.IntegrationSettings
+import com.example.model.InternetConnectionStatus
 import com.example.model.LiveReadinessReport
 import com.example.model.LocalDatabaseStats
 import com.example.model.PracticeConnectionMode
 import com.example.model.PracticeSessionState
 import com.example.model.RiskPolicy
+import com.example.model.SavedCredentialSummary
+import com.example.model.SecurityVaultPreferences
 import com.example.model.SystemDiagnosticsReport
+import com.example.model.UnlockedCredentialSecret
 import com.example.model.UserProfile
 import com.example.ui.components.DiagnosticsLiveGatePanel
+import com.example.ui.components.SecurityAndCredentialVaultSection
 import com.example.ui.theme.LocalTradingColors
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -128,6 +134,16 @@ fun SettingsDocsScreen(
     onTestPracticeConnection: () -> Unit = {},
     onSyncPracticeBalance: () -> Unit = {},
     onSignOutPractice: (clearSavedCredentials: Boolean) -> Unit = {},
+    internetStatus: InternetConnectionStatus = InternetConnectionStatus(),
+    deviceSecurity: DeviceSecurityReport = DeviceSecurityReport(),
+    vaultSecurityPrefs: SecurityVaultPreferences = SecurityVaultPreferences(),
+    savedCredentials: List<SavedCredentialSummary> = emptyList(),
+    onRefreshDeviceAndNetworkStatus: () -> Unit = {},
+    onUpdateSecurityVaultPrefs: (SecurityVaultPreferences) -> Unit = {},
+    onSaveVaultCredential: (String, String, String, PracticeConnectionMode) -> Unit = { _, _, _, _ -> },
+    onUnlockVaultCredential: (String) -> UnlockedCredentialSecret? = { null },
+    onDeleteVaultCredential: (String) -> Unit = {},
+    onSecurityFeedback: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -198,7 +214,9 @@ fun SettingsDocsScreen(
         }
 
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("settings_connect_lazy_column"),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -444,6 +462,22 @@ fun SettingsDocsScreen(
                     }
                 }
             }
+        }
+
+        // 0.5 Network Connectivity, Root/Dev Detection & Biometric Password Vault
+        item {
+            SecurityAndCredentialVaultSection(
+                internetStatus = internetStatus,
+                deviceSecurity = deviceSecurity,
+                vaultPrefs = vaultSecurityPrefs,
+                savedCredentials = savedCredentials,
+                onRefreshStatus = onRefreshDeviceAndNetworkStatus,
+                onUpdateSecurityPrefs = onUpdateSecurityVaultPrefs,
+                onSaveCredential = onSaveVaultCredential,
+                onUnlockCredential = onUnlockVaultCredential,
+                onDeleteCredential = onDeleteVaultCredential,
+                onFeedbackMessage = onSecurityFeedback
+            )
         }
 
         // 1. Execution Mode Controller & FastAPI Hybrid Connector

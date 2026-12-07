@@ -15,9 +15,15 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.IntegrationSettings
 import com.example.model.PracticeConnectionMode
 import com.example.model.PracticeSessionState
+import com.example.model.SavedCredentialSummary
+import com.example.model.SecurityVaultPreferences
+import com.example.model.UnlockedCredentialSecret
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 import java.security.KeyStore
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -61,6 +67,11 @@ class SecureCredentialVault(context: Context) {
         val PRACTICE_CURRENCY = stringPreferencesKey("practice_currency")
         val PRACTICE_STATUS_DETAIL = stringPreferencesKey("practice_status_detail")
         val SELECTED_ML_MODEL_ID = stringPreferencesKey("selected_ml_model_id")
+        val BIOMETRIC_APP_LOCK = booleanPreferencesKey("security_biometric_app_lock")
+        val BIOMETRIC_AUTOFILL = booleanPreferencesKey("security_biometric_autofill")
+        val BLOCK_LIVE_ON_ROOT = booleanPreferencesKey("security_block_live_on_root")
+        val WARN_ON_DEV_MODE = booleanPreferencesKey("security_warn_on_dev_mode")
+        val CREDENTIALS_UPDATED_AT = longPreferencesKey("security_credentials_updated_at")
     }
 
     val settingsFlow: Flow<IntegrationSettings> = appContext.integrationDataStore.data.map { prefs ->
@@ -118,11 +129,146 @@ class SecureCredentialVault(context: Context) {
         prefs[Keys.SELECTED_ML_MODEL_ID].orEmpty().ifBlank { DEFAULT_LOCAL_MODEL_ID }
     }
 
+    val securityPrefsFlow: Flow<SecurityVaultPreferences> = appContext.integrationDataStore.data.map { prefs ->
+        SecurityVaultPreferences(
+            biometricAppLockEnabled = prefs[Keys.BIOMETRIC_APP_LOCK] ?: false,
+            biometricAutofillEnabled = prefs[Keys.BIOMETRIC_AUTOFILL] ?: true,
+            blockLiveOnRootedDevice = prefs[Keys.BLOCK_LIVE_ON_ROOT] ?: true,
+            warnOnDeveloperMode = prefs[Keys.WARN_ON_DEV_MODE] ?: true
+        )
+    }
+
+    val savedCredentialsFlow: Flow<List<SavedCredentialSummary>> = appContext.integrationDataStore.data.map { prefs ->
+        // Reference revision timestamp so Flow re-emits after vault writes
+        prefs[Keys.CREDENTIALS_UPDATED_AT]
+        loadSavedCredentialSummaries()
+    }
+
     suspend fun saveSelectedMlModelId(modelId: String) {
         val clean = modelId.trim().ifBlank { DEFAULT_LOCAL_MODEL_ID }
         appContext.integrationDataStore.edit { prefs ->
             prefs[Keys.SELECTED_ML_MODEL_ID] = clean
         }
+    }
+
+    suspend fun saveSecurityVaultPreferences(preferences: SecurityVaultPreferences) {
+        appContext.integrationDataStore.edit { prefs ->
+            prefs[Keys.BIOMETRIC_APP_LOCK] = preferences.biometricAppLockEnabled
+            prefs[Keys.BIOMETRIC_AUTOFILL] = preferences.biometricAutofillEnabled
+            prefs[Keys.BLOCK_LIVE_ON_ROOT] = preferences.blockLiveOnRootedDevice
+            prefs[Keys.WARN_ON_DEV_MODE] = preferences.warnOnDeveloperMode
+        }
+    }
+
+    suspend fun saveCredentialEntry(
+        label: String,
+        username: String,
+        password: String,
+        connectionMode: PracticeConnectionMode = PracticeConnectionMode.IQ_OPTION_DIRECT,
+        existingId: String? = null
+    ): SavedCredentialSummary {
+        val cleanUsername = username.trim()
+        val cleanLabel = label.trim().ifBlank { cleanUsername }
+        require(cleanUsername.isNotEmpty() && password.isNotEmpty()) {
+            "ชื่อผู้ใช้และรหัสผ่านต้องไม่ว่าง"
+        }
+        val entries = readEncryptedCredentialObjects().toMutableList()
+        val now = System.currentTimeMillis()
+        val matchIdx = entries.indexOfFirst { obj ->
+            (existingId != null && obj.optString("id") == existingId) ||
+                (obj.optString("username").equals(cleanUsername, ignoreCase = true) &&
+                    obj.optString("mode") == connectionMode.name)
+        }
+        val entryId = if (matchIdx >= 0) {
+            entries[matchIdx].optString("id").ifBlank { UUID.randomUUID().toString() }
+        } else {
+            existingId ?: UUID.randomUUID().toString()
+        }
+        val newJson = JSONObject().apply {
+            put("id", entryId)
+            put("label", cleanLabel)
+            put("username", cleanUsername)
+            put("password", password)
+            put("mode", connectionMode.name)
+            put("updatedAtMillis", now)
+        }
+        if (matchIdx >= 0) {
+            entries[matchIdx] = newJson
+        } else {
+            entries.add(0, newJson)
+        }
+        persistEncryptedCredentialObjects(entries)
+        appContext.integrationDataStore.edit { prefs ->
+            prefs[Keys.CREDENTIALS_UPDATED_AT] = now
+        }
+        return SavedCredentialSummary(
+            id = entryId,
+            label = cleanLabel,
+            username = cleanUsername,
+            usernameMasked = maskUsername(cleanUsername),
+            connectionMode = connectionMode,
+            updatedAtMillis = now
+        )
+    }
+
+    fun loadSavedCredentialSummaries(): List<SavedCredentialSummary> {
+        return readEncryptedCredentialObjects().mapNotNull { obj ->
+            val id = obj.optString("id")
+            val username = obj.optString("username")
+            if (id.isBlank() || username.isBlank()) return@mapNotNull null
+            val mode = PracticeConnectionMode.safeValueOf(obj.optString("mode"))
+            val label = obj.optString("label").ifBlank { username }
+            val updated = obj.optLong("updatedAtMillis", 0L)
+            SavedCredentialSummary(
+                id = id,
+                label = label,
+                username = username,
+                usernameMasked = maskUsername(username),
+                connectionMode = mode,
+                updatedAtMillis = updated
+            )
+        }.sortedByDescending { it.updatedAtMillis }
+    }
+
+    fun unlockCredentialSecret(id: String): UnlockedCredentialSecret? {
+        val obj = readEncryptedCredentialObjects().firstOrNull { it.optString("id") == id } ?: return null
+        val username = obj.optString("username")
+        val password = obj.optString("password")
+        if (username.isBlank() || password.isBlank()) return null
+        return UnlockedCredentialSecret(
+            id = id,
+            label = obj.optString("label").ifBlank { username },
+            username = username,
+            password = password,
+            connectionMode = PracticeConnectionMode.safeValueOf(obj.optString("mode"))
+        )
+    }
+
+    suspend fun deleteCredentialEntry(id: String) {
+        val remaining = readEncryptedCredentialObjects().filterNot { it.optString("id") == id }
+        persistEncryptedCredentialObjects(remaining)
+        appContext.integrationDataStore.edit { prefs ->
+            prefs[Keys.CREDENTIALS_UPDATED_AT] = System.currentTimeMillis()
+        }
+    }
+
+    private fun readEncryptedCredentialObjects(): List<JSONObject> {
+        val raw = readEncryptedSecret(KEY_SAVED_CREDENTIALS_JSON).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { idx -> arr.optJSONObject(idx) }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistEncryptedCredentialObjects(items: List<JSONObject>) {
+        if (items.isEmpty()) {
+            removeEncryptedSecret(KEY_SAVED_CREDENTIALS_JSON)
+            return
+        }
+        val arr = JSONArray()
+        items.forEach { arr.put(it) }
+        storeEncryptedSecret(KEY_SAVED_CREDENTIALS_JSON, arr.toString())
     }
 
     suspend fun savePracticeSession(
@@ -172,6 +318,14 @@ class SecureCredentialVault(context: Context) {
             }
             prefs[Keys.PRACTICE_CURRENCY] = currency.ifBlank { "USD" }
             prefs[Keys.PRACTICE_STATUS_DETAIL] = statusDetail
+        }
+        if (rememberSession && !email.isNullOrBlank() && !password.isNullOrBlank()) {
+            saveCredentialEntry(
+                label = displayName.trim().ifBlank { "IQ Option (${connectionMode.label})" },
+                username = email.trim(),
+                password = password,
+                connectionMode = connectionMode
+            )
         }
     }
 
@@ -308,6 +462,7 @@ class SecureCredentialVault(context: Context) {
         private const val KEY_PRACTICE_EMAIL = "enc_practice_email"
         private const val KEY_PRACTICE_PASSWORD = "enc_practice_password"
         private const val KEY_IQ_SSID = "enc_iq_option_ssid"
+        private const val KEY_SAVED_CREDENTIALS_JSON = "enc_saved_credentials_v1"
         const val DEFAULT_LOCAL_MODEL_ID = "local_xgb_ensemble"
 
         fun maskEmail(email: String?): String {
@@ -318,6 +473,14 @@ class SecureCredentialVault(context: Context) {
             val domain = parts.getOrElse(1) { "local" }
             return if (local.length <= 2) "${local.firstOrNull() ?: '*'}***@$domain"
             else "${local.take(2)}***@$domain"
+        }
+
+        fun maskUsername(raw: String?): String {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isEmpty()) return "***"
+            if (clean.contains("@")) return maskEmail(clean)
+            return if (clean.length <= 2) "${clean.first()}***"
+            else "${clean.take(2)}***${clean.takeLast(1)}"
         }
     }
 }

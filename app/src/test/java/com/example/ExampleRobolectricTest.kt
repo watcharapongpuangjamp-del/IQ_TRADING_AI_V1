@@ -465,4 +465,89 @@ class ExampleRobolectricTest {
       .performScrollToNode(hasTestTag("journal_origin_auto_practice"))
     composeTestRule.onNodeWithTag("journal_origin_auto_practice").performScrollTo().assertExists()
   }
+
+  @Test
+  fun `secure credential vault stores masked credentials unlocks secrets deletes and saves security prefs`() =
+    kotlinx.coroutines.runBlocking {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val vault = com.example.security.SecureCredentialVault(context)
+
+      val saved = vault.saveCredentialEntry(
+        label = "IQ Main Practice",
+        username = "quant.trader@example.com",
+        password = "UltraSecretVaultPass!99",
+        connectionMode = com.example.model.PracticeConnectionMode.IQ_OPTION_DIRECT
+      )
+      org.junit.Assert.assertEquals("qu***@example.com", saved.usernameMasked)
+
+      val summaries = vault.loadSavedCredentialSummaries()
+      org.junit.Assert.assertTrue(summaries.any { it.id == saved.id && it.usernameMasked == "qu***@example.com" })
+
+      val unlocked = vault.unlockCredentialSecret(saved.id)
+      org.junit.Assert.assertNotNull(unlocked)
+      assertEquals("quant.trader@example.com", unlocked?.username)
+      assertEquals("UltraSecretVaultPass!99", unlocked?.password)
+
+      vault.saveSecurityVaultPreferences(
+        com.example.model.SecurityVaultPreferences(
+          biometricAppLockEnabled = false,
+          biometricAutofillEnabled = true,
+          blockLiveOnRootedDevice = true,
+          warnOnDeveloperMode = true
+        )
+      )
+
+      vault.deleteCredentialEntry(saved.id)
+      org.junit.Assert.assertNull(vault.unlockCredentialSecret(saved.id))
+    }
+
+  @Test
+  fun `connectivity strip and encrypted credential vault UI work end to end`() {
+    composeTestRule.setContent {
+      IQTradingTheme {
+        AppNavigation()
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("internet_status_pill").assertExists()
+    composeTestRule.onNodeWithTag("device_integrity_pill").assertExists()
+
+    composeTestRule.onNodeWithTag("auth_quick_demo_button").performScrollTo().performClick()
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      composeTestRule.onAllNodesWithTag("nav_settings_docs").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeTestRule.onNodeWithTag("internet_status_pill").assertExists()
+    composeTestRule.onNodeWithTag("device_integrity_pill").assertExists()
+
+    composeTestRule.onNodeWithTag("nav_settings_docs").performClick()
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      composeTestRule.onAllNodesWithTag("settings_connect_lazy_column").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeTestRule.onNodeWithTag("settings_connect_lazy_column")
+      .performScrollToNode(hasTestTag("device_security_monitor_card"))
+    composeTestRule.onNodeWithTag("device_security_monitor_card").assertExists()
+
+    composeTestRule.onNodeWithTag("settings_connect_lazy_column")
+      .performScrollToNode(hasTestTag("credential_vault_card"))
+    composeTestRule.onNodeWithTag("credential_vault_card").assertExists()
+
+    composeTestRule.onNodeWithTag("settings_connect_lazy_column")
+      .performScrollToNode(hasTestTag("vault_add_credential_button"))
+    composeTestRule.onNodeWithTag("vault_add_credential_button").performClick()
+
+    composeTestRule.waitUntil(timeoutMillis = 3_000L) {
+      composeTestRule.onAllNodesWithTag("vault_add_username_input").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeTestRule.onNodeWithTag("vault_add_label_input").performTextInput("Practice Vault")
+    composeTestRule.onNodeWithTag("vault_add_username_input").performTextInput("vault.user@test.io")
+    composeTestRule.onNodeWithTag("vault_add_password_input").performTextInput("MyPass123!")
+    composeTestRule.onNodeWithTag("vault_add_save_button").performClick()
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      org.robolectric.shadows.ShadowLooper.shadowMainLooper()
+        .idleFor(200, java.util.concurrent.TimeUnit.MILLISECONDS)
+      composeTestRule.onAllNodesWithText("Practice Vault").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeTestRule.onNodeWithText("Practice Vault").assertExists()
+  }
 }

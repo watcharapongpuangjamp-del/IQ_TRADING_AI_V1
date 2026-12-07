@@ -2,6 +2,7 @@ package com.example.engine
 
 import com.example.model.BackendHealthState
 import com.example.model.DataQualitySummary
+import com.example.model.DeviceSecurityReport
 import com.example.model.ExecutionMode
 import com.example.model.IntegrationSettings
 import com.example.model.LiveReadinessGateItem
@@ -21,7 +22,9 @@ object LiveReadinessEvaluator {
         dataQuality: DataQualitySummary,
         unresolvedOrdersCount: Int,
         currentMode: ExecutionMode,
-        ownerConfirmed: Boolean = false
+        ownerConfirmed: Boolean = false,
+        deviceSecurity: DeviceSecurityReport? = null,
+        blockLiveOnRooted: Boolean = true
     ): LiveReadinessReport {
         val hasLiveCapability = "LIVE_ORDERS" in backendHealth.supportedCapabilities
         val brokerVerified = backendHealth.connected && backendHealth.liveAuthorized && hasLiveCapability
@@ -44,12 +47,16 @@ object LiveReadinessEvaluator {
             else -> "Risk caps พร้อม: สูงสุด $${riskPolicy.maxTradeAmount.toInt()}/ไม้, ขาดทุนสูงสุด $${riskPolicy.maxDailyLoss.toInt()}/วัน, Max DD $${riskPolicy.maxDrawdown.toInt()}"
         }
 
+        val rootBlocked = (deviceSecurity?.isRooted == true) && blockLiveOnRooted
         val isHttpsBackend = settings.backendBaseUrl.trim().startsWith("https://", ignoreCase = true)
-        val authValid = settings.hasBackendToken && (isHttpsBackend || settings.backendBaseUrl.contains("10.0.2.2") || settings.backendBaseUrl.contains("localhost"))
+        val authValid = !rootBlocked &&
+            settings.hasBackendToken &&
+            (isHttpsBackend || settings.backendBaseUrl.contains("10.0.2.2") || settings.backendBaseUrl.contains("localhost"))
         val authDetail = when {
+            rootBlocked -> "ตรวจพบสิทธิ์ Root บนอุปกรณ์ — ระบบความปลอดภัยบล็อกโหมด LIVE อัตโนมัติ"
             !settings.hasBackendToken -> "ยังไม่ตั้งค่า Backend Bearer Token ใน Encrypted Vault"
             !authValid -> "แนะนำใช้ HTTPS URL สำหรับการส่งคำสั่ง LIVE"
-            else -> "Keystore AES Token & API Authentication พร้อมใช้งาน"
+            else -> "Keystore AES Token & ความปลอดภัยอุปกรณ์พร้อมใช้งาน"
         }
 
         val execPassed = (unresolvedOrdersCount == 0) && dataQuality.valid

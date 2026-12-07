@@ -35,12 +35,15 @@ import com.example.model.BrokerDryRunReport
 import com.example.model.Candle
 import com.example.model.DailyPnLSummary
 import com.example.model.DataQualitySummary
+import com.example.connectivity.NetworkConnectivityMonitor
+import com.example.model.DeviceSecurityReport
 import com.example.model.DiagnosticCheckStatus
 import com.example.model.DriftStatus
 import com.example.model.ExecutionMode
 import com.example.model.ExecutionSource
 import com.example.model.ExecutionStage
 import com.example.model.IntegrationSettings
+import com.example.model.InternetConnectionStatus
 import com.example.model.LiveReadinessReport
 import com.example.model.LocalDatabaseStats
 import com.example.model.MarketRegime
@@ -57,6 +60,8 @@ import com.example.model.ReplaySessionState
 import com.example.model.RiskPolicy
 import com.example.model.RiskValidationResult
 import com.example.model.SUPPORTED_INSTRUMENTS
+import com.example.model.SavedCredentialSummary
+import com.example.model.SecurityVaultPreferences
 import com.example.model.SelectableMlModel
 import com.example.model.SignalAnalysis
 import com.example.model.StrategyConfig
@@ -73,8 +78,10 @@ import com.example.model.TradingInvestmentMode
 import com.example.model.TradeDirection
 import com.example.model.TradeRecord
 import com.example.model.TradeStatus
+import com.example.model.UnlockedCredentialSecret
 import com.example.model.UserProfile
 import com.example.model.WebSocketConnectionState
+import com.example.security.DeviceSecurityInspector
 import com.example.security.SecretRedactor
 import com.example.security.SecureCredentialVault
 import com.example.ui.notifications.TradingNotificationHelper
@@ -158,7 +165,9 @@ class TradingViewModel(
     private val currentUserId: String = "local_trader",
     private val userDisplayName: String = "Local Trader",
     private val userEmail: String? = null,
-    private val iqOptionClient: IqOptionDirectClient = IqOptionDirectClient()
+    private val iqOptionClient: IqOptionDirectClient = IqOptionDirectClient(),
+    private val networkMonitor: NetworkConnectivityMonitor? = null,
+    private val securityInspector: DeviceSecurityInspector? = null
 ) : ViewModel() {
 
     private data class PendingIqTradeMeta(
@@ -232,6 +241,21 @@ class TradingViewModel(
     val integrationSettings: StateFlow<IntegrationSettings> = credentialVault.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), IntegrationSettings())
 
+    private val _internetStatus = MutableStateFlow(networkMonitor?.refreshNow() ?: InternetConnectionStatus())
+    val internetStatus: StateFlow<InternetConnectionStatus> = _internetStatus.asStateFlow()
+
+    private val _deviceSecurityReport = MutableStateFlow(securityInspector?.inspect() ?: DeviceSecurityReport())
+    val deviceSecurityReport: StateFlow<DeviceSecurityReport> = _deviceSecurityReport.asStateFlow()
+
+    val vaultSecurityPrefs: StateFlow<SecurityVaultPreferences> = credentialVault.securityPrefsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), SecurityVaultPreferences())
+
+    val savedCredentials: StateFlow<List<SavedCredentialSummary>> = credentialVault.savedCredentialsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    private val _isAppUnlocked = MutableStateFlow(false)
+    val isAppUnlocked: StateFlow<Boolean> = _isAppUnlocked.asStateFlow()
+
     val databaseStats: StateFlow<LocalDatabaseStats> = localRepository.observeDatabaseStats(currentUserId)
         .catch { emit(LocalDatabaseStats()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), LocalDatabaseStats())
@@ -298,12 +322,10 @@ class TradingViewModel(
 
     val liveReadinessReport: StateFlow<LiveReadinessReport> =
         combine(
-            _backendHealth,
-            riskPolicyState,
-            integrationSettings,
-            _terminalState,
-            profileState
-        ) { health, riskUi, settings, term, profUi ->
+            combine(_backendHealth, riskPolicyState, integrationSettings) { h, r, s -> Triple(h, r, s) },
+            combine(_terminalState, profileState) { t, p -> t to p },
+            combine(_deviceSecurityReport, vaultSecurityPrefs) { sec, prefs -> sec to prefs }
+        ) { (health, riskUi, settings), (term, profUi), (secReport, secPrefs) ->
             val policy = (riskUi as? LocalUiState.Success)?.data ?: RiskPolicy(userId = currentUserId)
             val mode = ExecutionMode.safeValueOf((profUi as? LocalUiState.Success)?.data?.executionMode)
             val dq = term.dataQuality ?: DataQualitySummary(valid = false, reason = "รอข้อมูลแท่งเทียน")
@@ -314,7 +336,9 @@ class TradingViewModel(
                 dataQuality = dq,
                 unresolvedOrdersCount = term.unresolvedOrdersCount,
                 currentMode = mode,
-                ownerConfirmed = mode == ExecutionMode.LIVE
+                ownerConfirmed = mode == ExecutionMode.LIVE,
+                deviceSecurity = secReport,
+                blockLiveOnRooted = secPrefs.blockLiveOnRootedDevice
             )
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), LiveReadinessReport())
 
@@ -331,6 +355,16 @@ class TradingViewModel(
     private var strategyEvalTickCounter = 0
 
     init {
+        networkMonitor?.let { monitor ->
+            viewModelScope.launch {
+                monitor.status.collect { status ->
+                    _internetStatus.value = status
+                }
+            }
+        }
+        securityInspector?.let { inspector ->
+            _deviceSecurityReport.value = inspector.inspect()
+        }
         viewModelScope.launch {
             localRepository.ensureUserBootstrap(currentUserId, userDisplayName, userEmail)
                 .onFailure { _snackbarMessage.value = "เตรียมฐานข้อมูล SQLite เริ่มต้นไม่สำเร็จ: ${it.localizedMessage}" }
@@ -2224,7 +2258,9 @@ class TradingViewModel(
                         ?: DataQualitySummary(valid = false, reason = "ไม่มีข้อมูลตลาด"),
                     unresolvedOrdersCount = _terminalState.value.unresolvedOrdersCount,
                     currentMode = currentExecutionMode(),
-                    ownerConfirmed = explicitLiveConfirmation
+                    ownerConfirmed = explicitLiveConfirmation,
+                    deviceSecurity = _deviceSecurityReport.value,
+                    blockLiveOnRooted = vaultSecurityPrefs.value.blockLiveOnRootedDevice
                 )
                 if (!gateReport.prerequisitesReady) {
                     _snackbarMessage.value = "โหมด LIVE ถูกล็อก: ${gateReport.blockingReasons.firstOrNull() ?: "ยังไม่ผ่าน Live Readiness Gate"}"
@@ -2342,6 +2378,7 @@ class TradingViewModel(
     fun runSystemDiagnostics() {
         viewModelScope.launch {
             _isDiagnosticsBusy.value = true
+            refreshDeviceAndNetworkStatus(showToast = false)
             val vaultOk = credentialVault.verifyKeystoreReady()
             val term = _terminalState.value
             val dq = term.dataQuality ?: MultiTimeframeLocalEngine.inspectDataQuality(term.candles)
@@ -2356,7 +2393,10 @@ class TradingViewModel(
                 activeMlModel = _activeMlModel.value,
                 unresolvedOrdersCount = term.unresolvedOrdersCount,
                 currentMode = currentExecutionMode(),
-                vaultRoundTripOk = vaultOk
+                vaultRoundTripOk = vaultOk,
+                internetStatus = _internetStatus.value,
+                deviceSecurity = _deviceSecurityReport.value,
+                blockLiveOnRooted = vaultSecurityPrefs.value.blockLiveOnRootedDevice
             )
 
             val baseUrl = integrationSettings.value.backendBaseUrl
@@ -2505,6 +2545,11 @@ class TradingViewModel(
             }
             if (password.length < 4 && !isCompleting2fa) {
                 _authError.value = "กรุณากรอกรหัสผ่านอย่างน้อย 4 ตัวอักษร (เข้ารหัสด้วย Android Keystore AES-256)"
+                return@launch
+            }
+
+            if (connectionMode != PracticeConnectionMode.STANDALONE_ON_DEVICE && !_internetStatus.value.isConnected) {
+                _authError.value = "ไม่มีการเชื่อมต่ออินเทอร์เน็ต (${_internetStatus.value.detailTh}) — กรุณาเปิด Wi-Fi/Mobile Data หรือใช้โหมด Standalone Sim"
                 return@launch
             }
 
@@ -2809,6 +2854,10 @@ class TradingViewModel(
             _isAuthBusy.value = true
             try {
                 val current = practiceSession.value
+                if (current.connectionMode != PracticeConnectionMode.STANDALONE_ON_DEVICE && !_internetStatus.value.isConnected) {
+                    _snackbarMessage.value = "ไม่สามารถซิงค์ยอดได้: ไม่มีอินเทอร์เน็ต (${_internetStatus.value.detailTh})"
+                    return@launch
+                }
                 when (current.connectionMode) {
                     PracticeConnectionMode.IQ_OPTION_DIRECT -> {
                         if (!iqOptionClient.isConnected) {
@@ -2867,6 +2916,10 @@ class TradingViewModel(
             _isAuthBusy.value = true
             try {
                 val current = practiceSession.value
+                if (current.connectionMode != PracticeConnectionMode.STANDALONE_ON_DEVICE && !_internetStatus.value.isConnected) {
+                    _snackbarMessage.value = "ไม่มีการเชื่อมต่ออินเทอร์เน็ต (${_internetStatus.value.detailTh})"
+                    return@launch
+                }
                 val baseUrl = integrationSettings.value.backendBaseUrl
                 val token = credentialVault.getBackendToken()
                 when (current.connectionMode) {
@@ -3102,6 +3155,10 @@ class TradingViewModel(
 
     fun testBackendConnection() {
         viewModelScope.launch {
+            if (!_internetStatus.value.isConnected) {
+                _snackbarMessage.value = "ไม่สามารถตรวจสอบ Backend ได้: ไม่มีอินเทอร์เน็ต (${_internetStatus.value.detailTh})"
+                return@launch
+            }
             _backendHealth.update { it.copy(checking = true) }
             val url = integrationSettings.value.backendBaseUrl
             val token = credentialVault.getBackendToken()
@@ -3914,8 +3971,72 @@ class TradingViewModel(
         }
     }
 
+    fun refreshDeviceAndNetworkStatus(showToast: Boolean = true) {
+        networkMonitor?.let { _internetStatus.value = it.refreshNow() }
+        securityInspector?.let { _deviceSecurityReport.value = it.inspect() }
+        if (showToast) {
+            val net = _internetStatus.value
+            val sec = _deviceSecurityReport.value
+            _snackbarMessage.value = "${net.labelTh} (${net.transportType.labelTh}) • ${sec.securityRiskLevel.labelTh}"
+        }
+    }
+
+    fun markAppUnlocked(unlocked: Boolean = true) {
+        _isAppUnlocked.value = unlocked
+    }
+
+    fun updateSecurityVaultPrefs(prefs: SecurityVaultPreferences) {
+        viewModelScope.launch {
+            credentialVault.saveSecurityVaultPreferences(prefs)
+            if (prefs.biometricAppLockEnabled) {
+                _isAppUnlocked.value = true
+            }
+            _snackbarMessage.value = "บันทึกการตั้งค่าความปลอดภัยและการเข้ารหัสอุปกรณ์แล้ว"
+        }
+    }
+
+    fun saveVaultCredential(
+        label: String,
+        username: String,
+        password: String,
+        connectionMode: PracticeConnectionMode = PracticeConnectionMode.IQ_OPTION_DIRECT,
+        existingId: String? = null
+    ) {
+        viewModelScope.launch {
+            val cleanUser = username.trim()
+            if (cleanUser.isBlank() || password.isBlank()) {
+                _snackbarMessage.value = "กรุณากรอกชื่อผู้ใช้และรหัสผ่านก่อนบันทึก"
+                return@launch
+            }
+            runCatching {
+                credentialVault.saveCredentialEntry(
+                    label = label,
+                    username = cleanUser,
+                    password = password,
+                    connectionMode = connectionMode,
+                    existingId = existingId
+                )
+            }.onSuccess { saved ->
+                _snackbarMessage.value = "เข้ารหัส Keystore AES-256 และบันทึก '${saved.label}' แล้ว"
+            }.onFailure { err ->
+                _snackbarMessage.value = "บันทึกข้อมูลไม่สำเร็จ: ${err.localizedMessage}"
+            }
+        }
+    }
+
+    fun unlockVaultCredential(id: String): UnlockedCredentialSecret? =
+        credentialVault.unlockCredentialSecret(id)
+
+    fun deleteVaultCredential(id: String) {
+        viewModelScope.launch {
+            credentialVault.deleteCredentialEntry(id)
+            _snackbarMessage.value = "ลบชื่อผู้ใช้และรหัสผ่านออกจาก Keystore Vault แล้ว"
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
+        networkMonitor?.stop()
         marketFeedJob?.cancel()
         backendClient.disconnectTickStream()
         iqOptionClient.disconnect()

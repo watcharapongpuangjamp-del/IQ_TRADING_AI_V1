@@ -822,3 +822,83 @@ data class TerminalCommandLogEntry(
     val status: TerminalCommandStatus,
     val lines: List<String>
 )
+
+enum class NetworkTransportType(val labelTh: String) {
+    WIFI("Wi-Fi"),
+    CELLULAR("Mobile Data"),
+    ETHERNET("Ethernet"),
+    VPN("VPN"),
+    OTHER("Network"),
+    NONE("Offline")
+}
+
+data class InternetConnectionStatus(
+    val isConnected: Boolean = true,
+    val isValidated: Boolean = true,
+    val isMetered: Boolean = false,
+    val transportType: NetworkTransportType = NetworkTransportType.WIFI,
+    val labelTh: String = "เชื่อมต่ออินเทอร์เน็ตแล้ว",
+    val detailTh: String = "พร้อมเชื่อมต่อเครือข่าย",
+    val checkedAtMillis: Long = System.currentTimeMillis()
+)
+
+enum class BiometricCapabilityStatus(val labelTh: String) {
+    AVAILABLE_STRONG_AND_CREDENTIAL("พร้อมใช้สแกนลายนิ้วมือ / Face ID / PIN"),
+    AVAILABLE_BIOMETRIC_ONLY("พร้อมใช้สแกนลายนิ้วมือ / ใบหน้า"),
+    AVAILABLE_PIN_OR_PATTERN_ONLY("พร้อมใช้ PIN / รหัสผ่านล็อกหน้าจอ"),
+    NOT_ENROLLED("ยังไม่ได้ตั้งค่า Biometric หรือ PIN ในเครื่อง"),
+    UNAVAILABLE("อุปกรณ์ไม่รองรับหรือปิดใช้งานชั่วคราว");
+
+    val canAuthenticate: Boolean
+        get() = this == AVAILABLE_STRONG_AND_CREDENTIAL ||
+            this == AVAILABLE_BIOMETRIC_ONLY ||
+            this == AVAILABLE_PIN_OR_PATTERN_ONLY
+}
+
+enum class SecurityRiskLevel(val labelTh: String) {
+    SECURE("อุปกรณ์ปลอดภัย"),
+    ADVISORY("เปิดโหมดพัฒนา / ดีบัก"),
+    HIGH_RISK("ตรวจพบสิทธิ์ Root")
+}
+
+data class DeviceSecurityReport(
+    val isRooted: Boolean = false,
+    val rootIndicators: List<String> = emptyList(),
+    val isDeveloperModeEnabled: Boolean = false,
+    val isAdbEnabled: Boolean = false,
+    val isWirelessAdbEnabled: Boolean = false,
+    val isDebuggerAttached: Boolean = false,
+    val isEmulator: Boolean = false,
+    val developerIndicators: List<String> = emptyList(),
+    val biometricCapability: BiometricCapabilityStatus = BiometricCapabilityStatus.UNAVAILABLE,
+    val biometricSummaryTh: String = "กำลังตรวจสอบสิทธิ์อุปกรณ์...",
+    val hasDeviceScreenLock: Boolean = false,
+    val keystoreHardwareReady: Boolean = true,
+    val securityRiskLevel: SecurityRiskLevel = SecurityRiskLevel.SECURE,
+    val summaryMessage: String = "อุปกรณ์ปลอดภัย พร้อมเข้ารหัส Keystore AES-256",
+    val checkedAtMillis: Long = System.currentTimeMillis()
+)
+
+data class SavedCredentialSummary(
+    val id: String,
+    val label: String,
+    val username: String,
+    val usernameMasked: String,
+    val connectionMode: PracticeConnectionMode = PracticeConnectionMode.IQ_OPTION_DIRECT,
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
+data class UnlockedCredentialSecret(
+    val id: String,
+    val label: String,
+    val username: String,
+    val password: String,
+    val connectionMode: PracticeConnectionMode = PracticeConnectionMode.IQ_OPTION_DIRECT
+)
+
+data class SecurityVaultPreferences(
+    val biometricAppLockEnabled: Boolean = false,
+    val biometricAutofillEnabled: Boolean = true,
+    val blockLiveOnRootedDevice: Boolean = true,
+    val warnOnDeveloperMode: Boolean = true
+)
