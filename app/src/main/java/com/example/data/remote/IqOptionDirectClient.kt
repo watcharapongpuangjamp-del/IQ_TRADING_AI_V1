@@ -1232,7 +1232,8 @@ class IqOptionDirectClient(
             )
         }
 
-        val spec = SUPPORTED_INSTRUMENTS.firstOrNull { it.symbol == instrument } ?: SUPPORTED_INSTRUMENTS.first()
+        val spec = SUPPORTED_INSTRUMENTS.firstOrNull { it.symbol == instrument }
+            ?: throw IllegalArgumentException("Unsupported IQ Option instrument: $instrument")
         val defaultProfit = (spec.payoutRate * 100.0).roundToInt()
 
         var snap = runCatching { ensureInitializationData(force = false) }.getOrNull()
