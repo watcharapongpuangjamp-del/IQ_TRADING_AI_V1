@@ -1141,7 +1141,7 @@ class TradingEnginesUnitTest {
         assertEquals(0L, expBinary % 900L)
         assertTrue(expBinary - 1_700_000_010L >= 300L)
 
-        assertEquals(listOf(1, 76), codec.candidateActiveIds("EUR/USD"))
+        assertTrue(codec.resolveTradableTargets("EUR/USD", 60, null).isEmpty())
     }
 
     @Test

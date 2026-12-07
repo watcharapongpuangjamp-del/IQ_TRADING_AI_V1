@@ -324,7 +324,16 @@ def test_order_lifecycle_10_states_audit_events(client: TestClient) -> None:
     assert states == ["CREATED", "VALIDATED", "AUTHORIZED", "SUBMITTED", "ACCEPTED", "SETTLED"]
 
 
+def _disable_loss_cooldown_for_reconciliation_test(client: TestClient) -> None:
+    # These tests validate reconciliation sequencing, not the separate loss-cooldown gate.
+    policy = client.get("/api/v1/risk/policy").json()
+    policy["cooldown_minutes"] = 0
+    response = client.put("/api/v1/risk/policy", json=policy)
+    assert response.status_code == 200
+
+
 def test_unknown_timeout_never_resubmits_and_blocks_new_orders_until_reconciled(client: TestClient) -> None:
+    _disable_loss_cooldown_for_reconciliation_test(client)
     connector = client.app.state.connector
     connector.queue_simulation_behavior("TIMEOUT", persistent_unknown=True)
 
@@ -397,6 +406,7 @@ def test_unknown_timeout_never_resubmits_and_blocks_new_orders_until_reconciled(
 
 
 def test_pending_order_auto_reconciles_before_new_trade_without_double_counting(client: TestClient) -> None:
+    _disable_loss_cooldown_for_reconciliation_test(client)
     connector = client.app.state.connector
     connector.queue_simulation_behavior("PENDING")
 
