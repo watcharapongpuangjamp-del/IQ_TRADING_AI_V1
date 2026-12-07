@@ -799,57 +799,67 @@ class IQOptionBrokerConnector(BrokerConnector):
         return out
 
     def _resolve_targets(self, instrument: str, expiry_seconds: int, fallback_profit: int = 85) -> List[Dict[str, Any]]:
-        pref_type = 3 if expiry_seconds <= 300 else 1
-        alt_type = 1 if pref_type == 3 else 3
+        """
+        Resolve executable products only from the latest broker initialization snapshot.
+
+        Expiry currently selects the requested product family (Turbo <= 300s,
+        Binary > 300s), but the connector must never invent active IDs, mark a
+        suspended asset tradable, or silently fall back to the other product family.
+        """
+        preferred_type = 3 if int(expiry_seconds) <= 300 else 1
         base = normalize_iq_ticker(instrument)
         explicit_otc = base.endswith("-OTC")
         root = base[:-4] if explicit_otc else base
-        otc = f"{root}-OTC"
+        allowed_tickers = {f"{root}-OTC"} if explicit_otc else {root, f"{root}-OTC"}
 
-        ordered: List[Dict[str, Any]] = []
+        snapshot = self._init_snapshot or {}
+        candidates = snapshot.get("candidates") or []
+        resolved: List[Dict[str, Any]] = []
         seen: set[Tuple[int, int]] = set()
 
-        def _add(item: Dict[str, Any]) -> None:
-            k = (int(item["active_id"]), int(item["option_type_id"]))
-            if k not in seen:
-                seen.add(k)
-                ordered.append(item)
+        for candidate in candidates:
+            if not isinstance(candidate, dict) or not candidate.get("tradable"):
+                continue
+            try:
+                active_id = int(candidate.get("active_id", 0))
+                option_type_id = int(candidate.get("option_type_id", 0))
+            except (TypeError, ValueError):
+                continue
+            ticker = normalize_iq_ticker(str(candidate.get("ticker", "")))
+            if active_id <= 0 or ticker not in allowed_tickers or option_type_id != preferred_type:
+                continue
+            key = (active_id, option_type_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            resolved.append(dict(candidate))
 
-        snap = self._init_snapshot
-        if snap and snap.get("candidates"):
-            open_list = [c for c in snap["candidates"] if c.get("tradable")]
-            if explicit_otc:
-                for c in open_list:
-                    if c["ticker"] == otc and c["option_type_id"] == pref_type:
-                        _add(c)
-                for c in open_list:
-                    if c["ticker"] == otc and c["option_type_id"] == alt_type:
-                        _add(c)
-            else:
-                for t_type, tick in ((pref_type, root), (pref_type, otc), (alt_type, root), (alt_type, otc)):
-                    for c in open_list:
-                        if c["ticker"] == tick and c["option_type_id"] == t_type:
-                            _add(c)
+        # Prefer the explicitly requested OTC/non-OTC market, then permit the
+        # alternate ticker only when broker metadata independently marks it tradable.
+        resolved.sort(key=lambda item: (item.get("ticker") != base, int(item["active_id"])))
+        return resolved
 
-        if not ordered:
-            fallback_ids = (
-                [OTC_ACTIVE_IDS.get(instrument, 76)]
-                if explicit_otc
-                else [self._active_id_cache.get(instrument, PRIMARY_ACTIVE_IDS.get(instrument, 1)), OTC_ACTIVE_IDS.get(instrument, 76)]
-            )
-            for opt_type in (pref_type, alt_type):
-                for aid in fallback_ids:
-                    is_otc = aid == OTC_ACTIVE_IDS.get(instrument) and aid != PRIMARY_ACTIVE_IDS.get(instrument)
-                    _add(
-                        {
-                            "active_id": aid,
-                            "ticker": otc if is_otc else root,
-                            "option_type_id": opt_type,
-                            "is_otc": is_otc,
-                            "tradable": True,
-                            "profit_percent": fallback_profit,
-                        }
-                    )
+    def _resolve_candle_active_ids(self, instrument: str) -> List[int]:
+        """Resolve candle sources from broker metadata without assuming option type."""
+        base = normalize_iq_ticker(instrument)
+        explicit_otc = base.endswith("-OTC")
+        root = base[:-4] if explicit_otc else base
+        allowed_tickers = {f"{root}-OTC"} if explicit_otc else {root, f"{root}-OTC"}
+        snapshot = self._init_snapshot or {}
+        candidates = snapshot.get("candidates") or []
+        ordered: List[int] = []
+        seen: set[int] = set()
+        for candidate in candidates:
+            if not isinstance(candidate, dict) or not candidate.get("tradable"):
+                continue
+            try:
+                active_id = int(candidate.get("active_id", 0))
+            except (TypeError, ValueError):
+                continue
+            ticker = normalize_iq_ticker(str(candidate.get("ticker", "")))
+            if active_id > 0 and ticker in allowed_tickers and active_id not in seen:
+                seen.add(active_id)
+                ordered.append(active_id)
         return ordered
 
     async def get_candles(self, instrument: str, timeframe: str, limit: int = 80) -> List[Dict[str, float]]:
@@ -857,13 +867,11 @@ class IQOptionBrokerConnector(BrokerConnector):
             raise ConnectionError("IQ Option Practice broker is not connected.")
         tf_sec = 60 if timeframe == "1m" else (300 if timeframe == "5m" else 900)
         await self._ensure_init_data(force=False)
-        targets = self._resolve_targets(instrument, tf_sec)
-        candidates = [int(t["active_id"]) for t in targets] + [
-            self._active_id_cache.get(instrument, PRIMARY_ACTIVE_IDS.get(instrument, 1)),
-            OTC_ACTIVE_IDS.get(instrument, 76),
-        ]
-        seen: set[int] = set()
-        unique_candidates = [cid for cid in candidates if not (cid in seen or seen.add(cid))]
+        unique_candidates = self._resolve_candle_active_ids(instrument)
+        if not unique_candidates:
+            raise ConnectionError(
+                f"IQ Option broker metadata has no active tradable market for {instrument}; refusing guessed Active IDs."
+            )
 
         now_sec = self._server_now_sec()
         for active_id in unique_candidates:
@@ -927,8 +935,29 @@ class IQOptionBrokerConnector(BrokerConnector):
         targets = self._resolve_targets(instrument, expiry_seconds, default_profit)
 
         corr = correlation_id or f"corr_{uuid.uuid4().hex[:10]}"
+        if not targets:
+            rejected_id = f"iq_rej_{uuid.uuid4().hex[:10]}"
+            reason = (
+                f"No broker-confirmed tradable {'Turbo' if expiry_seconds <= 300 else 'Binary'} "
+                f"market metadata for {instrument}; no order was submitted."
+            )
+            rejected = ConnectorOrderResult(
+                order_id=rejected_id,
+                status="REJECTED",
+                entry_price=0.0,
+                exit_price=0.0,
+                pnl=0.0,
+                message=reason,
+                lifecycle_state="REJECTED",
+                settlement_outcome=None,
+                broker_order_id=None,
+                correlation_id=corr,
+            )
+            self._orders[rejected_id] = rejected
+            return rejected
+
         latest_price = 0.0
-        first_aid = int(targets[0]["active_id"]) if targets else PRIMARY_ACTIVE_IDS.get(instrument, 1)
+        first_aid = int(targets[0]["active_id"])
         cached = self._latest_candles.get((first_aid, 60))
         if cached:
             latest_price = float(cached[-1]["close"])
