@@ -117,30 +117,6 @@ object IqOptionProtocolCodec {
     const val DEFAULT_VERIFY_2FA_URL = "https://auth.iqoption.com/api/v2/verify/2fa"
     const val DEFAULT_WS_URL = "wss://iqoption.com/echo/websocket"
 
-    val PRIMARY_ACTIVE_IDS: Map<String, Int> = mapOf(
-        "EUR/USD" to 1,
-        "EUR/USD-OTC" to 76,
-        "GBP/USD" to 5,
-        "GBP/USD-OTC" to 77,
-        "USD/JPY" to 6,
-        "USD/JPY-OTC" to 79,
-        "BTC/USD" to 816,
-        "XAU/USD" to 74,
-        "XAU/USD-OTC" to 829
-    )
-
-    val OTC_ACTIVE_IDS: Map<String, Int> = mapOf(
-        "EUR/USD" to 76,
-        "EUR/USD-OTC" to 76,
-        "GBP/USD" to 77,
-        "GBP/USD-OTC" to 77,
-        "USD/JPY" to 79,
-        "USD/JPY-OTC" to 79,
-        "BTC/USD" to 816,
-        "XAU/USD" to 829,
-        "XAU/USD-OTC" to 829
-    )
-
     fun normalizeTicker(rawName: String): String {
         var clean = rawName.trim().uppercase()
         for (prefix in listOf("FRONT.", "CRYPTO.", "FOREX.", "STOCKS.", "COMMODITIES.")) {
@@ -175,14 +151,11 @@ object IqOptionProtocolCodec {
         val ticker = normalizeTicker(instrument)
         return initSnapshot?.candidates
             .orEmpty()
-            .filter { it.isTradableNow && it.normalizedTicker == ticker }
+            .filter { it.enabled && !it.isSuspended && it.normalizedTicker == ticker }
             .distinctBy { it.activeId }
             .sortedWith(compareByDescending<TradableActiveCandidate> { it.activeId == cachedActiveId }
                 .thenBy { it.activeId })
     }
-
-    @Deprecated("Use broker initialization metadata via resolveTradableCandleTargets")
-    fun candidateActiveIds(instrument: String, cachedActiveId: Int? = null): List<Int> = emptyList()
 
     fun isWithinSchedule(scheduleArray: JSONArray?, nowEpochSec: Long): Boolean {
         if (scheduleArray == null || scheduleArray.length() == 0) return true
