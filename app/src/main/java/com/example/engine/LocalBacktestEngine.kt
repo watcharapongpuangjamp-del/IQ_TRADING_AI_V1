@@ -3,7 +3,11 @@ package com.example.engine
 import com.example.model.BacktestReport
 import com.example.model.BacktestTradeSample
 import com.example.model.Candle
+import com.example.model.CustomBacktestStrategySpec
+import com.example.model.CustomIndicatorRule
+import com.example.model.CustomRuleCombinator
 import com.example.model.PerformanceBreakdownRow
+import com.example.model.StrategyConfig
 import com.example.model.TradeDirection
 import com.example.model.WalkForwardFoldResult
 import kotlin.math.max
@@ -12,9 +16,33 @@ import kotlin.math.round
 
 /**
  * Pure-Kotlin chronological zero-look-ahead multi-fold walk-forward backtester.
- * Evaluates strictly causal slices `ordered.subList(start, idx + 1)` and settles on `idx + expiryBars`.
+ * Supports built-in quantitative strategy modules AND user-defined Custom Technical Analysis
+ * Strategies (`CustomBacktestStrategySpec`) evaluated on historical IQ Option / cached candles.
  */
 object LocalBacktestEngine {
+
+    const val CUSTOM_STRATEGY_ID = "custom_user_strategy"
+
+    fun runCustomStrategyBacktest(
+        candles: List<Candle>,
+        instrument: String,
+        timeframe: String,
+        customSpec: CustomBacktestStrategySpec,
+        stakeAmount: Double = customSpec.strategyConfig.tradeAmount,
+        dataSourceLabel: String? = null,
+        initialCapital: Double = 500.0
+    ): Result<BacktestReport> = runBacktest(
+        candles = candles,
+        instrument = instrument,
+        timeframe = timeframe,
+        strategyId = CUSTOM_STRATEGY_ID,
+        stakeAmount = stakeAmount,
+        payoutRate = customSpec.payoutRate,
+        expiryBars = customSpec.expiryBars,
+        customSpec = customSpec,
+        dataSourceLabel = dataSourceLabel,
+        initialCapital = initialCapital
+    )
 
     fun runBacktest(
         candles: List<Candle>,
@@ -24,60 +52,98 @@ object LocalBacktestEngine {
         stakeAmount: Double = 25.0,
         payoutRate: Double = 0.85,
         expiryBars: Int = 1,
-        warmupBars: Int = 35
+        warmupBars: Int = 35,
+        customSpec: CustomBacktestStrategySpec? = null,
+        dataSourceLabel: String? = null,
+        initialCapital: Double = 500.0
     ): Result<BacktestReport> {
         val ordered = candles.sortedBy { it.timestampMillis }
         val dq = MultiTimeframeLocalEngine.inspectDataQuality(ordered)
         if (!dq.valid) {
             return Result.failure(IllegalArgumentException("Backtest data quality failed: ${dq.reason}"))
         }
-        val minRequired = warmupBars + expiryBars + 5
+
+        val isCustom = strategyId == CUSTOM_STRATEGY_ID || customSpec != null
+        val effectiveCustomSpec = if (isCustom) {
+            customSpec ?: CustomBacktestStrategySpec()
+        } else {
+            null
+        }
+        val effectiveExpiry = (effectiveCustomSpec?.expiryBars ?: expiryBars).coerceIn(1, 10)
+        val (resolvedName, cfg) = if (effectiveCustomSpec != null) {
+            effectiveCustomSpec.strategyConfig.name.ifBlank { "Custom Strategy" } to effectiveCustomSpec.strategyConfig
+        } else {
+            LocalStrategySelectorEngine.findTemplateConfig(strategyId)
+        }
+
+        val indicatorWarmup = maxOf(
+            warmupBars,
+            cfg.emaSlow + 2,
+            cfg.bbPeriod + 2,
+            cfg.rsiPeriod + 2
+        )
+        val effectiveWarmup = if (ordered.size >= indicatorWarmup + effectiveExpiry + 5) {
+            indicatorWarmup
+        } else {
+            warmupBars
+        }
+        val minRequired = effectiveWarmup + effectiveExpiry + 5
         if (ordered.size < minRequired) {
             return Result.failure(
                 IllegalArgumentException("Need at least $minRequired candles for backtest (got ${ordered.size}).")
             )
         }
 
-        val (resolvedName, cfg) = LocalStrategySelectorEngine.findTemplateConfig(strategyId)
         val effectiveStake = stakeAmount.coerceIn(1.0, 100_000.0)
-        val effectivePayout = payoutRate.coerceIn(0.10, 1.50)
+        val effectivePayout = (effectiveCustomSpec?.payoutRate ?: payoutRate).coerceIn(0.10, 1.50)
+        val effectiveInitialCapital = max(initialCapital, effectiveStake * 5.0)
 
         var equity = 0.0
         var peak = 0.0
         var maxDd = 0.0
+        var maxDdPct = 0.0
         var grossProfit = 0.0
         var grossLoss = 0.0
         var wins = 0
         var losses = 0
+        var curWinStreak = 0
+        var curLossStreak = 0
+        var maxWinStreak = 0
+        var maxLossStreak = 0
         val equityCurve = mutableListOf(0.0)
         val trades = mutableListOf<BacktestTradeSample>()
         val tradeIndices = mutableListOf<Int>()
 
-        var idx = warmupBars
-        val limitIdx = ordered.size - expiryBars - 1
+        var idx = effectiveWarmup
+        val limitIdx = ordered.size - effectiveExpiry - 1
         while (idx <= limitIdx) {
-            val window = ordered.subList(max(0, idx - 80), idx + 1)
+            val window = ordered.subList(max(0, idx - 100), idx + 1)
             val snap = TechnicalAnalysisEngine.analyze(window, cfg)
             var activeId = strategyId
             var activeName = resolvedName
-            if (strategyId == "auto") {
-                val report = LocalStrategySelectorEngine.evaluate(
-                    candles = window,
-                    currentRegime = snap.regime,
-                    autoSelect = true
-                )
-                activeId = report.selectedStrategyId
-                activeName = report.selectedStrategyName
+
+            val dir = if (effectiveCustomSpec != null) {
+                evaluateCustomStrategyDirection(window, snap, effectiveCustomSpec)
+            } else {
+                if (strategyId == "auto") {
+                    val report = LocalStrategySelectorEngine.evaluate(
+                        candles = window,
+                        currentRegime = snap.regime,
+                        autoSelect = true
+                    )
+                    activeId = report.selectedStrategyId
+                    activeName = report.selectedStrategyName
+                }
+                LocalStrategySelectorEngine.evaluateBarDirection(activeId, window, cfg)
             }
 
-            val dir = LocalStrategySelectorEngine.evaluateBarDirection(activeId, window, cfg)
             if (dir == TradeDirection.NO_TRADE) {
                 idx += 1
                 continue
             }
 
             val entryBar = ordered[idx + 1]
-            val exitBar = ordered[idx + expiryBars]
+            val exitBar = ordered[idx + effectiveExpiry]
             val entryPrice = entryBar.open
             val exitPrice = exitBar.close
             val won = if (dir == TradeDirection.CALL) exitPrice > entryPrice else exitPrice < entryPrice
@@ -86,14 +152,25 @@ object LocalBacktestEngine {
             if (won) {
                 wins += 1
                 grossProfit += pnl
+                curWinStreak += 1
+                curLossStreak = 0
+                maxWinStreak = max(maxWinStreak, curWinStreak)
             } else {
                 losses += 1
                 grossLoss += -pnl
+                curLossStreak += 1
+                curWinStreak = 0
+                maxLossStreak = max(maxLossStreak, curLossStreak)
             }
 
             equity = round2(equity + pnl)
             peak = max(peak, equity)
-            maxDd = max(maxDd, round2(peak - equity))
+            val dd = round2(peak - equity)
+            maxDd = max(maxDd, dd)
+            val peakCapital = max(effectiveInitialCapital, effectiveInitialCapital + peak)
+            if (peakCapital > 1e-9) {
+                maxDdPct = max(maxDdPct, round2((dd / peakCapital) * 100.0))
+            }
             equityCurve.add(equity)
 
             trades.add(
@@ -109,7 +186,7 @@ object LocalBacktestEngine {
                 )
             )
             tradeIndices.add(idx)
-            idx += max(1, expiryBars)
+            idx += max(1, effectiveExpiry)
         }
 
         val totalTrades = wins + losses
@@ -120,16 +197,24 @@ object LocalBacktestEngine {
             else -> 0.0
         }
         val expectancy = if (totalTrades > 0) round2(equity / totalTrades) else 0.0
+        val avgWin = if (wins > 0) round2(grossProfit / wins) else 0.0
+        val avgLoss = if (losses > 0) round2(grossLoss / losses) else 0.0
+        val recoveryFactor = when {
+            maxDd > 1e-9 -> round2(equity / maxDd)
+            equity > 0.0 -> 9.99
+            else -> 0.0
+        }
+        val returnOnCapitalPct = round2((equity / effectiveInitialCapital) * 100.0)
 
         val foldCount = when {
             ordered.size >= 90 -> 3
             ordered.size >= 60 -> 2
             else -> 1
         }
-        val evalSpan = max(1, (limitIdx - warmupBars + 1))
+        val evalSpan = max(1, (limitIdx - effectiveWarmup + 1))
         val foldSpan = max(1, evalSpan / foldCount)
         val walkForwardFolds = (0 until foldCount).map { f ->
-            val startBar = warmupBars + (f * foldSpan)
+            val startBar = effectiveWarmup + (f * foldSpan)
             val endBar = if (f == foldCount - 1) limitIdx else min(limitIdx, startBar + foldSpan - 1)
             val foldTrades = trades.indices
                 .filter { ti -> tradeIndices[ti] in startBar..endBar }
@@ -198,15 +283,25 @@ object LocalBacktestEngine {
 
         val validationSummary = buildString {
             append("WF ${foldCount}-Fold: $positiveFolds/$foldCount folds >= 0")
-            append(" • WinRate $winRatePct% • PF $profitFactor • MaxDD $${round2(maxDd)}")
+            append(" • WinRate $winRatePct% • PF $profitFactor • MaxDD $${round2(maxDd)} (${round2(maxDdPct)}%)")
             append(if (outOfSamplePassed) " [PASSED]" else " [BLOCKED]")
+        }
+
+        val resolvedSource = dataSourceLabel?.takeIf { it.isNotBlank() } ?: "Local Walk-Forward SQLite"
+        val paramsSummary = if (effectiveCustomSpec != null) {
+            val rulesDesc = effectiveCustomSpec.enabledRules.joinToString("+") { it.label }
+            "EMA ${cfg.emaFast}/${cfg.emaSlow} • RSI ${cfg.rsiPeriod}(${cfg.rsiOversold}/${cfg.rsiOverbought}) • " +
+                "MACD ${cfg.macdFast}/${cfg.macdSlow}/${cfg.macdSignal} • BB ${cfg.bbPeriod}/${cfg.bbStdDev} • " +
+                "Expiry ${effectiveExpiry} bar • ${effectiveCustomSpec.combinator.label} [$rulesDesc]"
+        } else {
+            "Module: $resolvedName • MinConf ${cfg.minConfidence}% • Expiry ${effectiveExpiry} bar"
         }
 
         return Result.success(
             BacktestReport(
                 instrument = instrument,
                 timeframe = timeframe,
-                strategyId = strategyId,
+                strategyId = if (effectiveCustomSpec != null) CUSTOM_STRATEGY_ID else strategyId,
                 strategyName = resolvedName,
                 barsEvaluated = ordered.size,
                 totalTrades = totalTrades,
@@ -221,13 +316,101 @@ object LocalBacktestEngine {
                 expectancy = expectancy,
                 equityCurve = equityCurve.takeLast(80),
                 simulatedTrades = trades.takeLast(40),
-                sourceLabel = "Local Walk-Forward SQLite",
+                sourceLabel = resolvedSource,
                 walkForwardFolds = walkForwardFolds,
                 outOfSamplePassed = outOfSamplePassed,
                 regimeBreakdown = regimeBreakdown,
-                validationSummary = validationSummary
+                validationSummary = validationSummary,
+                maxDrawdownPct = round2(maxDdPct),
+                avgWin = avgWin,
+                avgLoss = avgLoss,
+                maxConsecutiveWins = maxWinStreak,
+                maxConsecutiveLosses = maxLossStreak,
+                recoveryFactor = recoveryFactor,
+                returnOnCapitalPct = returnOnCapitalPct,
+                initialCapital = round2(effectiveInitialCapital),
+                dataSourceSummary = "$resolvedSource (${ordered.size} bars • $instrument $timeframe)",
+                testedParametersSummary = paramsSummary
             )
         )
+    }
+
+    /**
+     * Evaluates a user-defined technical analysis strategy strictly on the closed-bar window `window`.
+     */
+    fun evaluateCustomStrategyDirection(
+        window: List<Candle>,
+        snapshot: com.example.model.TechnicalSnapshot,
+        spec: CustomBacktestStrategySpec
+    ): TradeDirection {
+        val cfg: StrategyConfig = spec.strategyConfig
+        if (spec.combinator == CustomRuleCombinator.SIGNAL_ENGINE_CONFIDENCE) {
+            return SignalEngine.evaluate(window, snapshot, cfg).direction
+        }
+
+        val rules = spec.enabledRules.ifEmpty {
+            setOf(
+                CustomIndicatorRule.EMA_CROSS_TREND,
+                CustomIndicatorRule.RSI_ZONE,
+                CustomIndicatorRule.MACD_MOMENTUM
+            )
+        }
+        val lastClose = window.last().close
+
+        val votes = rules.map { rule ->
+            when (rule) {
+                CustomIndicatorRule.EMA_CROSS_TREND -> when {
+                    snapshot.emaFast > snapshot.emaSlow -> TradeDirection.CALL
+                    snapshot.emaFast < snapshot.emaSlow -> TradeDirection.PUT
+                    else -> TradeDirection.NO_TRADE
+                }
+                CustomIndicatorRule.RSI_ZONE -> when {
+                    snapshot.rsi <= cfg.rsiOversold -> TradeDirection.CALL
+                    snapshot.rsi >= cfg.rsiOverbought -> TradeDirection.PUT
+                    else -> TradeDirection.NO_TRADE
+                }
+                CustomIndicatorRule.MACD_MOMENTUM -> when {
+                    snapshot.macdLine > snapshot.macdSignal && snapshot.macdHistogram > 0.0 -> TradeDirection.CALL
+                    snapshot.macdLine < snapshot.macdSignal && snapshot.macdHistogram < 0.0 -> TradeDirection.PUT
+                    else -> TradeDirection.NO_TRADE
+                }
+                CustomIndicatorRule.BOLLINGER_REVERSION -> when {
+                    lastClose <= snapshot.bbLower -> TradeDirection.CALL
+                    lastClose >= snapshot.bbUpper -> TradeDirection.PUT
+                    else -> TradeDirection.NO_TRADE
+                }
+                CustomIndicatorRule.ADX_TREND_FILTER -> when {
+                    snapshot.adx >= spec.adxMinThreshold && snapshot.plusDi > snapshot.minusDi -> TradeDirection.CALL
+                    snapshot.adx >= spec.adxMinThreshold && snapshot.minusDi > snapshot.plusDi -> TradeDirection.PUT
+                    else -> TradeDirection.NO_TRADE
+                }
+                CustomIndicatorRule.STOCHASTIC_CROSS -> when {
+                    snapshot.stochasticK <= 25.0 && snapshot.stochasticK >= snapshot.stochasticD -> TradeDirection.CALL
+                    snapshot.stochasticK >= 75.0 && snapshot.stochasticK <= snapshot.stochasticD -> TradeDirection.PUT
+                    else -> TradeDirection.NO_TRADE
+                }
+            }
+        }
+
+        val callVotes = votes.count { it == TradeDirection.CALL }
+        val putVotes = votes.count { it == TradeDirection.PUT }
+
+        return when (spec.combinator) {
+            CustomRuleCombinator.ALL_REQUIRED -> when {
+                callVotes == rules.size -> TradeDirection.CALL
+                putVotes == rules.size -> TradeDirection.PUT
+                else -> TradeDirection.NO_TRADE
+            }
+            CustomRuleCombinator.MAJORITY_VOTE -> {
+                val quorum = max(1, (rules.size + 1) / 2)
+                when {
+                    callVotes > putVotes && callVotes >= quorum -> TradeDirection.CALL
+                    putVotes > callVotes && putVotes >= quorum -> TradeDirection.PUT
+                    else -> TradeDirection.NO_TRADE
+                }
+            }
+            CustomRuleCombinator.SIGNAL_ENGINE_CONFIDENCE -> TradeDirection.NO_TRADE
+        }
     }
 
     private fun round2(v: Double): Double = round(v * 100.0) / 100.0

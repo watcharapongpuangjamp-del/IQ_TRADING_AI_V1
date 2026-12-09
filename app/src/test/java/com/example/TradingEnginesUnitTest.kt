@@ -1944,6 +1944,12 @@ private class InMemoryTradingDao : com.example.data.local.TradingDao {
 
     override suspend fun getRecentCandlesOnce() = candles.sortedBy { it.timestampMillis }.take(1000)
 
+    override suspend fun getCandlesForInstrumentOnce(instrument: String, timeframe: String, limit: Int) =
+        candles
+            .filter { it.instrument == instrument && it.timeframe == timeframe }
+            .sortedBy { it.timestampMillis }
+            .takeLast(limit)
+
     override fun observeOrderLedger(userId: String) =
         kotlinx.coroutines.flow.flowOf(orderLedger.values.filter { it.userId == userId }.sortedByDescending { it.createdAtMillis })
 

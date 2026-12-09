@@ -243,6 +243,23 @@ class LocalTradingRepository(
                     status = TradeStatus.CANCELLED.name,
                     pnl = 0.0
                 )
+                val ledgerEntry = tradingDao.getOrderById(row.tradeId)
+                if (ledgerEntry != null &&
+                    ledgerEntry.lifecycleState != OrderLifecycleState.SETTLED.name &&
+                    ledgerEntry.lifecycleState != OrderLifecycleState.FAILED.name &&
+                    ledgerEntry.lifecycleState != OrderLifecycleState.REJECTED.name
+                ) {
+                    tradingDao.updateOrderLedgerStatus(
+                        orderId = row.tradeId,
+                        lifecycleState = OrderLifecycleState.FAILED.name,
+                        brokerOrderId = ledgerEntry.brokerOrderId,
+                        exitPrice = row.entryPrice,
+                        pnl = 0.0,
+                        retryCount = ledgerEntry.retryCount + 1,
+                        lastError = "เคลียร์ออเดอร์ค้างเก่าจากเซสชันก่อน",
+                        updatedAtMillis = System.currentTimeMillis()
+                    )
+                }
                 cleared++
             }
         }
@@ -274,9 +291,25 @@ class LocalTradingRepository(
 
     suspend fun cacheCandles(instrument: String, timeframe: String, candles: List<Candle>) {
         withContext(Dispatchers.IO) {
+            val existing = tradingDao.getCandlesForInstrumentOnce(instrument, timeframe, 1000)
+                .map {
+                    Candle(
+                        timestampMillis = it.timestampMillis,
+                        open = it.open,
+                        high = it.high,
+                        low = it.low,
+                        close = it.close,
+                        volume = it.volume
+                    )
+                }
+            val merged = (existing + candles)
+                .associateBy { it.timestampMillis }
+                .values
+                .sortedBy { it.timestampMillis }
+                .takeLast(1000)
             tradingDao.clearCandles(instrument, timeframe)
             tradingDao.insertCandles(
-                candles.map {
+                merged.map {
                     CachedCandleEntity(
                         instrument = instrument,
                         timeframe = timeframe,
@@ -290,6 +323,26 @@ class LocalTradingRepository(
                 }
             )
         }
+    }
+
+    suspend fun getCachedCandlesOnce(
+        instrument: String,
+        timeframe: String,
+        limit: Int = 1000
+    ): List<Candle> = withContext(Dispatchers.IO) {
+        tradingDao.getCandlesForInstrumentOnce(instrument, timeframe, limit.coerceIn(1, 2000))
+            .map {
+                Candle(
+                    timestampMillis = it.timestampMillis,
+                    open = it.open,
+                    high = it.high,
+                    low = it.low,
+                    close = it.close,
+                    volume = it.volume
+                )
+            }
+            .sortedBy { it.timestampMillis }
+            .takeLast(limit.coerceIn(1, 2000))
     }
 
     // --- Durable Order Ledger & Reconciliation ---

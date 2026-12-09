@@ -550,4 +550,40 @@ class ExampleRobolectricTest {
     }
     composeTestRule.onNodeWithText("Practice Vault").assertExists()
   }
+
+  @Test
+  fun `custom strategy backtest lab runs and displays win rate profit factor and max drawdown`() {
+    composeTestRule.setContent {
+      IQTradingTheme {
+        AppNavigation()
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("auth_quick_demo_button").performScrollTo().performClick()
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      composeTestRule.onAllNodesWithTag("nav_strategy").fetchSemanticsNodes().isNotEmpty()
+    }
+
+    composeTestRule.onNodeWithTag("nav_strategy").performClick()
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      composeTestRule.onAllNodesWithTag("tab_backtest_lab").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeTestRule.onNodeWithTag("tab_backtest_lab").performClick()
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      composeTestRule.onAllNodesWithTag("custom_strategy_builder_card").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeTestRule.onNodeWithTag("backtest_custom_name_input").performScrollTo().performTextReplacement("Custom Scalp 1m")
+    composeTestRule.onNodeWithTag("custom_rule_bb_reversion").performScrollTo().performClick()
+    composeTestRule.onNodeWithTag("run_backtest_button").performScrollTo().performClick()
+
+    composeTestRule.waitUntil(timeoutMillis = 8_000L) {
+      org.robolectric.shadows.ShadowLooper.shadowMainLooper()
+        .idleFor(250, java.util.concurrent.TimeUnit.MILLISECONDS)
+      composeTestRule.onAllNodesWithTag("backtest_results_card").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeTestRule.onNodeWithTag("backtest_metric_win_rate").performScrollTo().assertExists()
+    composeTestRule.onNodeWithTag("backtest_metric_profit_factor").performScrollTo().assertExists()
+    composeTestRule.onNodeWithTag("backtest_metric_max_drawdown").performScrollTo().assertExists()
+  }
 }

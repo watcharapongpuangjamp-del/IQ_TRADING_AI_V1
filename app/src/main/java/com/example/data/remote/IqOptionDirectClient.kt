@@ -661,8 +661,8 @@ object IqOptionProtocolCodec {
             )
         }
 
-        val entryPrice = msg.optDouble("value", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
-            ?: msg.optDouble("price_open", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+        val entryPrice = msg?.optDouble("value", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
+            ?: msg?.optDouble("price_open", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
             ?: fallbackEntryPrice
 
         return IqOptionOrderAck(
@@ -678,34 +678,65 @@ object IqOptionProtocolCodec {
     fun parseOptionSettlement(
         msg: JSONObject,
         fallbackStake: Double,
-        fallbackEntryPrice: Double
+        fallbackEntryPrice: Double,
+        fallbackOptionId: String? = null
     ): IqOptionSettlement? {
-        val resultObj = msg.optJSONObject("result") ?: msg
-        val winStr = resultObj.optString("win", "").lowercase()
-        val isClosed = resultObj.optBoolean("is_closed", false)
-        if (!isClosed && winStr !in setOf("win", "loose", "loss", "equal")) {
+        val resultObj = msg.optJSONObject("result")
+            ?: msg.optJSONObject("option")
+            ?: msg
+        val winStr = resultObj.optString("win", "")
+            .ifBlank { resultObj.optString("result", "") }
+            .trim()
+            .lowercase()
+        val statusStr = resultObj.optString("status", "").trim().lowercase()
+        val closeTime = resultObj.optLong("close_time", 0L)
+        val hasCloseQuote = !resultObj.optDouble("close_value", Double.NaN).isNaN() ||
+            !resultObj.optDouble("exp_value", Double.NaN).isNaN() ||
+            !resultObj.optDouble("close_quote", Double.NaN).isNaN()
+        val isClosed = resultObj.optBoolean("is_closed", false) ||
+            statusStr in setOf("closed", "finished", "settled") ||
+            winStr in setOf("win", "loose", "loss", "lose", "equal", "draw") ||
+            (closeTime > 0L && hasCloseQuote)
+        if (!isClosed) {
             return null
         }
 
         val optId = resultObj.opt("id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
             ?: resultObj.opt("option_id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+            ?: msg.opt("id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+            ?: msg.opt("option_id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+            ?: fallbackOptionId?.takeIf { it.isNotBlank() }
             ?: return null
 
         val invested = resultObj.optDouble("amount", Double.NaN)
-            .takeIf { !it.isNaN() && it > 0.0 } ?: fallbackStake
-        val winAmount = resultObj.optDouble("win_amount", 0.0).takeIf { !it.isNaN() } ?: 0.0
+            .takeIf { !it.isNaN() && it > 0.0 }
+            ?: resultObj.optDouble("invest", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+            ?: resultObj.optDouble("price", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+            ?: fallbackStake
+        val winAmount = resultObj.optDouble("win_amount", Double.NaN)
+            .takeIf { !it.isNaN() }
+            ?: resultObj.optDouble("profit_amount", Double.NaN).takeIf { !it.isNaN() }
+            ?: resultObj.optDouble("close_profit", Double.NaN).takeIf { !it.isNaN() }
+            ?: 0.0
         val entryP = resultObj.optDouble("value", Double.NaN)
-            .takeIf { !it.isNaN() && it > 0.0 } ?: fallbackEntryPrice
+            .takeIf { !it.isNaN() && it > 0.0 }
+            ?: resultObj.optDouble("price_open", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+            ?: resultObj.optDouble("open_quote", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+            ?: fallbackEntryPrice
         val exitP = resultObj.optDouble("close_value", Double.NaN)
             .takeIf { !it.isNaN() && it > 0.0 }
             ?: resultObj.optDouble("exp_value", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+            ?: resultObj.optDouble("close_quote", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
             ?: entryP
 
-        val won = winStr == "win"
-        val isDraw = winStr == "equal"
+        val explicitDraw = winStr in setOf("equal", "draw")
+        val explicitLoss = winStr in setOf("loose", "loss", "lose")
+        val explicitWin = winStr == "win"
+        val isDraw = explicitDraw || (!explicitLoss && !explicitWin && kotlin.math.abs(winAmount - invested) < 0.01 && winAmount > 0.0)
+        val won = explicitWin || (!explicitLoss && !isDraw && winAmount > invested * 0.05 && winStr.isBlank())
         val rawPnl = when {
-            won -> if (winAmount > 0.0) winAmount - invested else invested * 0.85
             isDraw -> 0.0
+            won -> if (winAmount > 0.0) winAmount - invested else invested * 0.85
             else -> -invested
         }
         val roundedPnl = (rawPnl * 100.0).roundToLong() / 100.0
@@ -718,6 +749,129 @@ object IqOptionProtocolCodec {
             entryPrice = entryP,
             exitPrice = exitP
         )
+    }
+
+    fun positionMatchesOptionId(pos: JSONObject, optionId: String): Boolean {
+        val target = optionId.trim()
+        if (target.isBlank()) return false
+        val directCandidates = listOf(
+            pos.opt("id")?.toString(),
+            pos.opt("external_id")?.toString(),
+            pos.opt("option_id")?.toString()
+        )
+        if (directCandidates.any { it?.trim() == target }) return true
+
+        val rawEvent = pos.optJSONObject("raw_event") ?: return false
+        val rawCandidates = listOf(
+            rawEvent.opt("id")?.toString(),
+            rawEvent.opt("option_id")?.toString(),
+            rawEvent.opt("external_id")?.toString()
+        )
+        if (rawCandidates.any { it?.trim() == target }) return true
+
+        val orderIds = rawEvent.optJSONArray("order_ids") ?: return false
+        for (i in 0 until orderIds.length()) {
+            if (orderIds.opt(i)?.toString()?.trim() == target) return true
+        }
+        return false
+    }
+
+    fun parsePositionSettlement(
+        optionId: String,
+        pos: JSONObject,
+        fallbackStake: Double,
+        fallbackEntryPrice: Double
+    ): IqOptionSettlement? {
+        val rawEvent = pos.optJSONObject("raw_event")
+        val posStatus = pos.optString("status", "").trim().lowercase()
+        val rawStatus = rawEvent?.optString("status", "")?.trim()?.lowercase().orEmpty()
+        val rawWin = rawEvent?.optString("win", "")?.trim()?.lowercase()
+            ?.ifBlank { pos.optString("win", "").trim().lowercase() }
+            .orEmpty()
+        val isClosed = posStatus in setOf("closed", "finished", "settled") ||
+            rawStatus in setOf("closed", "finished", "settled") ||
+            rawEvent?.optBoolean("is_closed", false) == true ||
+            rawWin in setOf("win", "loose", "loss", "lose", "equal", "draw") ||
+            pos.optString("close_reason", "").isNotBlank()
+        if (!isClosed) return null
+
+        val invest = pos.optDouble("invest", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+            ?: rawEvent?.optDouble("amount", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
+            ?: pos.optDouble("amount", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+            ?: fallbackStake
+
+        val openQ = pos.optDouble("open_quote", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+            ?: rawEvent?.optDouble("value", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
+            ?: fallbackEntryPrice
+        val closeQ = pos.optDouble("close_quote", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+            ?: rawEvent?.optDouble("close_value", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
+            ?: rawEvent?.optDouble("exp_value", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
+            ?: openQ
+
+        val closeProfit = pos.optDouble("close_profit", Double.NaN).takeIf { !it.isNaN() }
+            ?: pos.optDouble("close_profit_enrolled", Double.NaN).takeIf { !it.isNaN() }
+            ?: rawEvent?.optDouble("win_amount", Double.NaN)?.takeIf { !it.isNaN() }
+            ?: rawEvent?.optDouble("profit_amount", Double.NaN)?.takeIf { !it.isNaN() }
+        val explicitPnl = pos.optDouble("pnl_realized", Double.NaN).takeIf { !it.isNaN() }
+            ?: pos.optDouble("pnl_net", Double.NaN).takeIf { !it.isNaN() }
+            ?: pos.optDouble("pnl", Double.NaN).takeIf { !it.isNaN() }
+            ?: rawEvent?.optDouble("pnl", Double.NaN)?.takeIf { !it.isNaN() }
+
+        val rawPnl = when {
+            rawWin == "win" -> when {
+                explicitPnl != null -> explicitPnl
+                closeProfit != null -> closeProfit - invest
+                else -> invest * 0.85
+            }
+            rawWin in setOf("loose", "loss", "lose") -> -invest
+            rawWin in setOf("equal", "draw") -> 0.0
+            closeProfit != null -> closeProfit - invest
+            explicitPnl != null -> explicitPnl
+            else -> return null
+        }
+
+        val roundedPnl = (rawPnl * 100.0).roundToLong() / 100.0
+        val isDraw = rawWin in setOf("equal", "draw") ||
+            (rawWin !in setOf("loose", "loss", "lose") && kotlin.math.abs(roundedPnl) < 0.01 && closeProfit != null && closeProfit > 0.0)
+        val won = rawWin == "win" || isDraw || (rawWin !in setOf("loose", "loss", "lose") && roundedPnl > 0.0)
+
+        return IqOptionSettlement(
+            optionId = optionId,
+            won = won,
+            isDraw = isDraw,
+            pnl = roundedPnl,
+            entryPrice = openQ,
+            exitPrice = closeQ
+        )
+    }
+
+    fun parseGetOptionsSettlement(
+        msgObj: JSONObject,
+        optionId: String,
+        fallbackStake: Double,
+        fallbackEntryPrice: Double
+    ): IqOptionSettlement? {
+        val root = msgObj.optJSONObject("result") ?: msgObj
+        val candidateArrays = listOfNotNull(
+            root.optJSONArray("closed_options"),
+            msgObj.optJSONArray("closed_options"),
+            root.optJSONArray("items"),
+            msgObj.optJSONArray("items"),
+            root.optJSONArray("options"),
+            msgObj.optJSONArray("options")
+        )
+        for (arr in candidateArrays) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val idMatch = item.opt("id")?.toString()?.trim() == optionId.trim() ||
+                    item.opt("option_id")?.toString()?.trim() == optionId.trim()
+                if (!idMatch) continue
+                parseOptionSettlement(item, fallbackStake, fallbackEntryPrice, fallbackOptionId = optionId)?.let {
+                    return it
+                }
+            }
+        }
+        return null
     }
 
     fun maskEmail(email: String): String {
@@ -778,6 +932,10 @@ class IqOptionDirectClient(
 
     @Volatile
     var practiceBalanceId: Long? = null
+        private set
+
+    @Volatile
+    var iqUserId: Long? = null
         private set
 
     @Volatile
@@ -912,8 +1070,9 @@ class IqOptionDirectClient(
             currentSessionId = "iq_mob_${UUID.randomUUID().toString().take(10)}"
             isConnected = true
 
-            // Preload market initialization schedule & payouts best-effort
+            // Preload market initialization schedule, profile user_id & position push subscriptions
             runCatching { ensureInitializationData(force = true) }
+            runCatching { subscribePositionUpdates() }
 
             val latencyMs = ((System.nanoTime() - startedNs) / 1_000_000.0).coerceAtLeast(1.0)
             IqOptionAuthOutcome.Success(
@@ -1017,7 +1176,11 @@ class IqOptionDirectClient(
             }
             "profile" -> {
                 val msg = frame.optJSONObject("msg") ?: return
-                val balances = msg.optJSONArray("balances") ?: return
+                val resultObj = msg.optJSONObject("result") ?: msg
+                val uid = resultObj.optLong("id", -1L).takeIf { it > 0L }
+                    ?: resultObj.optLong("user_id", -1L).takeIf { it > 0L }
+                if (uid != null) iqUserId = uid
+                val balances = resultObj.optJSONArray("balances") ?: return
                 IqOptionProtocolCodec.selectPracticeBalance(balances)?.let { info ->
                     practiceBalanceId = info.balanceId
                     currentPracticeBalance = info.amount
@@ -1026,30 +1189,44 @@ class IqOptionDirectClient(
             }
             "socket-option-closed", "option-closed" -> {
                 val msg = frame.optJSONObject("msg") ?: return
-                val optId = msg.opt("id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
-                    ?: msg.opt("option_id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }
-                if (optId != null) {
-                    closedOptions[optId] = msg
-                }
+                val payload = msg.optJSONObject("result") ?: msg.optJSONObject("option") ?: msg
+                val keys = listOfNotNull(
+                    payload.opt("id")?.toString(),
+                    payload.opt("option_id")?.toString(),
+                    msg.opt("id")?.toString(),
+                    msg.opt("option_id")?.toString()
+                ).map { it.trim() }.filter { it.isNotBlank() && it != "null" }.distinct()
+                keys.forEach { key -> closedOptions[key] = payload }
             }
             "position-changed" -> {
                 val msg = frame.optJSONObject("msg") ?: return
-                if (msg.optString("status", "").equals("closed", ignoreCase = true)) {
-                    msg.opt("id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }?.let { pid ->
-                        closedPositions[pid] = msg
+                val rawEvent = msg.optJSONObject("raw_event")
+                val isClosed = msg.optString("status", "").equals("closed", ignoreCase = true) ||
+                    rawEvent?.optString("status", "")?.equals("closed", ignoreCase = true) == true ||
+                    rawEvent?.optBoolean("is_closed", false) == true ||
+                    msg.has("close_profit") ||
+                    msg.has("close_quote")
+                if (isClosed) {
+                    val keys = mutableListOf<String>()
+                    listOf(
+                        msg.opt("id")?.toString(),
+                        msg.opt("external_id")?.toString(),
+                        msg.opt("option_id")?.toString(),
+                        rawEvent?.opt("id")?.toString(),
+                        rawEvent?.opt("option_id")?.toString(),
+                        rawEvent?.opt("external_id")?.toString()
+                    ).forEach { candidate ->
+                        val clean = candidate?.trim()
+                        if (!clean.isNullOrBlank() && clean != "null") keys.add(clean)
                     }
-                    msg.opt("external_id")?.toString()?.takeIf { it.isNotBlank() && it != "null" }?.let { eid ->
-                        closedPositions[eid] = msg
-                    }
-                    val orderIds = msg.optJSONObject("raw_event")?.optJSONArray("order_ids")
+                    val orderIds = rawEvent?.optJSONArray("order_ids")
                     if (orderIds != null) {
                         for (i in 0 until orderIds.length()) {
-                            val oid = orderIds.opt(i)?.toString()
-                            if (!oid.isNullOrBlank()) {
-                                closedPositions[oid] = msg
-                            }
+                            val oid = orderIds.opt(i)?.toString()?.trim()
+                            if (!oid.isNullOrBlank() && oid != "null") keys.add(oid)
                         }
                     }
+                    keys.distinct().forEach { key -> closedPositions[key] = msg }
                 }
             }
             "candle-generated" -> {
@@ -1127,18 +1304,31 @@ class IqOptionDirectClient(
     }
 
     private suspend fun fetchPracticeBalanceInternal(): PracticeBalanceInfo? {
+        var foundFromBilling: PracticeBalanceInfo? = null
         runCatching {
             val balBody = JSONObject()
                 .put("types_ids", JSONArray().put(1).put(4))
                 .put("tournaments_statuses_ids", JSONArray().put(3).put(2))
             val resp = sendMessage("internal-billing.get-balances", balBody, version = "1.0")
             val arr = resp.optJSONArray("msg")
-            IqOptionProtocolCodec.selectPracticeBalance(arr)?.let { return it }
+            foundFromBilling = IqOptionProtocolCodec.selectPracticeBalance(arr)
         }
 
-        val profResp = sendMessage("core.get-profile", JSONObject(), version = "1.0")
-        val msgObj = profResp.optJSONObject("msg")
+        if (foundFromBilling != null && iqUserId != null) {
+            return foundFromBilling
+        }
+
+        val profResp = runCatching { sendMessage("core.get-profile", JSONObject(), version = "1.0") }.getOrNull()
+        val msgObj = profResp?.optJSONObject("msg")
         val resultObj = msgObj?.optJSONObject("result") ?: msgObj
+        val uid = resultObj?.optLong("id", -1L)?.takeIf { it > 0L }
+            ?: resultObj?.optLong("user_id", -1L)?.takeIf { it > 0L }
+        if (uid != null) {
+            iqUserId = uid
+        }
+        if (foundFromBilling != null) {
+            return foundFromBilling
+        }
         val arr = resultObj?.optJSONArray("balances")
         return IqOptionProtocolCodec.selectPracticeBalance(arr)
     }
@@ -1206,6 +1396,96 @@ class IqOptionDirectClient(
         throw IllegalStateException("IQ Option ไม่ส่งข้อมูลแท่งเทียนสำหรับ $instrument")
     }
 
+    /**
+     * Fetches extended historical candles from IQ Option by paginating backwards via `to` epoch
+     * so custom strategies can be backtested across 120–1000 real historical bars.
+     */
+    suspend fun fetchHistoricalCandles(
+        instrument: String,
+        timeframeSec: Int,
+        totalCount: Int = 400
+    ): Result<List<Candle>> = runCatching {
+        if (!isConnected) throw IllegalStateException("IQ Option Practice ยังไม่ได้เชื่อมต่อ")
+        val targetCount = totalCount.coerceIn(60, 1000)
+        val firstBatch = fetchCandles(
+            instrument = instrument,
+            timeframeSec = timeframeSec,
+            count = min(300, targetCount)
+        ).getOrThrow()
+
+        if (firstBatch.size >= targetCount) {
+            return@runCatching firstBatch
+                .distinctBy { it.timestampMillis }
+                .sortedBy { it.timestampMillis }
+                .takeLast(targetCount)
+        }
+
+        val activeId = activeIdCache[instrument]
+            ?: IqOptionProtocolCodec.candidateActiveIds(instrument, activeIdCache[instrument]).firstOrNull()
+            ?: 1
+        val collected = LinkedHashMap<Long, Candle>()
+        firstBatch.forEach { collected[it.timestampMillis] = it }
+
+        var earliestEpochSec = (firstBatch.minOfOrNull { it.timestampMillis } ?: (serverNowEpochSec() * 1000L)) / 1000L
+        var batchCalls = 1
+        while (collected.size < targetCount && batchCalls < 4) {
+            val remaining = (targetCount - collected.size).coerceIn(30, 300)
+            val queryToSec = max(1L, earliestEpochSec - 1L)
+            val body = JSONObject()
+                .put("active_id", activeId)
+                .put("size", timeframeSec)
+                .put("to", queryToSec)
+                .put("count", remaining)
+            val resp = sendMessage("get-candles", body, version = "2.0")
+            val msgObj = resp.optJSONObject("msg")
+            val older = IqOptionProtocolCodec.parseCandlesArray(msgObj?.optJSONArray("candles"))
+            if (older.isEmpty()) break
+
+            var addedNew = 0
+            for (bar in older) {
+                if (!collected.containsKey(bar.timestampMillis)) {
+                    collected[bar.timestampMillis] = bar
+                    addedNew++
+                }
+            }
+            val nextEarliestSec = (older.minOfOrNull { it.timestampMillis } ?: 0L) / 1000L
+            if (addedNew == 0 || nextEarliestSec <= 0L || nextEarliestSec >= earliestEpochSec) break
+            earliestEpochSec = nextEarliestSec
+            batchCalls++
+        }
+
+        collected.values
+            .sortedBy { it.timestampMillis }
+            .takeLast(targetCount)
+    }
+
+    fun subscribePositionUpdates() {
+        val ws = webSocket ?: return
+        if (!isConnected) return
+        val balId = practiceBalanceId
+        val uid = iqUserId
+        val instrumentTypes = listOf("turbo-option", "binary-option", "digital-option", "blitz-option")
+        for (instType in instrumentTypes) {
+            val filters = JSONObject().put("instrument_type", instType)
+            if (uid != null && uid > 0L) filters.put("user_id", uid)
+            if (balId != null && balId > 0L) filters.put("user_balance_id", balId)
+            for (ver in listOf("3.0", "2.0")) {
+                val payload = JSONObject()
+                    .put("name", "subscribeMessage")
+                    .put("request_id", "subpos_${instType}_${UUID.randomUUID().toString().take(6)}")
+                    .put(
+                        "msg",
+                        JSONObject()
+                            .put("name", "portfolio.position-changed")
+                            .put("version", ver)
+                            .put("params", JSONObject().put("routingFilters", filters))
+                    )
+                    .toString()
+                runCatching { ws.send(payload) }
+            }
+        }
+    }
+
     fun subscribeLiveCandles(
         instrument: String,
         timeframeSec: Int,
@@ -1239,6 +1519,7 @@ class IqOptionDirectClient(
             )
             .toString()
         ws.send(subPayload)
+        subscribePositionUpdates()
     }
 
     suspend fun placePracticeOption(
@@ -1536,132 +1817,142 @@ class IqOptionDirectClient(
         stake: Double,
         fallbackEntryPrice: Double
     ): Result<IqOptionSettlement?> = runCatching {
-        closedOptions[optionId]?.let { cached ->
-            IqOptionProtocolCodec.parseOptionSettlement(cached, stake, fallbackEntryPrice)?.let {
-                refreshPracticeBalance()
-                return@runCatching it
+        val cleanId = optionId.trim()
+        if (cleanId.isBlank()) return@runCatching null
+
+        suspend fun finalizeSettlement(settlement: IqOptionSettlement): IqOptionSettlement {
+            digitalOrderMap.remove(cleanId)
+            runCatching { refreshPracticeBalance() }
+            return settlement
+        }
+
+        // 1. Check real-time WebSocket push caches first
+        closedOptions[cleanId]?.let { cached ->
+            IqOptionProtocolCodec.parseOptionSettlement(cached, stake, fallbackEntryPrice, fallbackOptionId = cleanId)?.let {
+                return@runCatching finalizeSettlement(it)
             }
         }
-        closedPositions[optionId]?.let { pos ->
-            parseDigitalPositionSettlement(optionId, pos, stake, fallbackEntryPrice)?.let {
-                refreshPracticeBalance()
-                return@runCatching it
+        closedPositions[cleanId]?.let { pos ->
+            IqOptionProtocolCodec.parsePositionSettlement(cleanId, pos, stake, fallbackEntryPrice)?.let {
+                return@runCatching finalizeSettlement(it)
             }
         }
         if (!isConnected) return@runCatching null
 
-        if (digitalOrderMap.containsKey(optionId)) {
-            val balId = practiceBalanceId ?: return@runCatching null
-            val histResp = sendMessage(
-                "portfolio.get-history-positions",
-                JSONObject()
-                    .put("user_balance_id", balId)
-                    .put("instrument_types", JSONArray().put("digital-option"))
-                    .put("limit", 15),
-                version = "2.0",
-                timeoutMs = 6_000L
-            )
-            val posArr = histResp.optJSONObject("msg")?.optJSONArray("positions")
-            if (posArr != null) {
-                for (i in 0 until posArr.length()) {
-                    val pos = posArr.optJSONObject(i) ?: continue
-                    val extId = pos.opt("external_id")?.toString()
-                    val pid = pos.opt("id")?.toString()
-                    val orderIds = pos.optJSONObject("raw_event")?.optJSONArray("order_ids")?.toString().orEmpty()
-                    if (extId == optionId || pid == optionId || orderIds.contains(optionId)) {
-                        parseDigitalPositionSettlement(optionId, pos, stake, fallbackEntryPrice)?.let {
-                            refreshPracticeBalance()
-                            return@runCatching it
+        val isKnownDigital = digitalOrderMap.containsKey(cleanId)
+
+        // 2. Try binary-options.get-option (standard for Turbo / Binary / Blitz)
+        if (!isKnownDigital) {
+            val numericId = cleanId.toLongOrNull()
+            val body = JSONObject().apply {
+                if (numericId != null) put("option_id", numericId) else put("option_id", cleanId)
+            }
+            val resp = runCatching {
+                sendMessage("binary-options.get-option", body, version = "1.0", timeoutMs = 5_000L)
+            }.getOrNull()
+            val msgObj = resp?.optJSONObject("msg")
+            if (msgObj != null) {
+                IqOptionProtocolCodec.parseOptionSettlement(msgObj, stake, fallbackEntryPrice, fallbackOptionId = cleanId)?.let {
+                    return@runCatching finalizeSettlement(it)
+                }
+            }
+        }
+
+        // 3. Query portfolio.get-history-positions across ALL IQ Option option types (Turbo, Binary, Digital, Blitz)
+        val balId = practiceBalanceId
+        if (balId != null && balId > 0L) {
+            val allInstrumentTypes = JSONArray()
+                .put("turbo-option")
+                .put("binary-option")
+                .put("digital-option")
+                .put("blitz-option")
+
+            for (ver in listOf("2.0", "1.0")) {
+                val histResp = runCatching {
+                    sendMessage(
+                        "portfolio.get-history-positions",
+                        JSONObject()
+                            .put("user_balance_id", balId)
+                            .put("instrument_types", allInstrumentTypes)
+                            .put("limit", 50)
+                            .put("offset", 0),
+                        version = ver,
+                        timeoutMs = 6_000L
+                    )
+                }.getOrNull()
+                val posArr = histResp?.optJSONObject("msg")?.optJSONArray("positions")
+                    ?: histResp?.optJSONObject("msg")?.optJSONObject("result")?.optJSONArray("positions")
+                if (posArr != null) {
+                    for (i in 0 until posArr.length()) {
+                        val pos = posArr.optJSONObject(i) ?: continue
+                        if (IqOptionProtocolCodec.positionMatchesOptionId(pos, cleanId)) {
+                            IqOptionProtocolCodec.parsePositionSettlement(cleanId, pos, stake, fallbackEntryPrice)?.let {
+                                return@runCatching finalizeSettlement(it)
+                            }
+                        }
+                    }
+                    break
+                }
+            }
+
+            // 4. Query get-options (legacy/binary closed_options bucket)
+            if (!isKnownDigital) {
+                val getOptsResp = runCatching {
+                    sendMessage(
+                        "get-options",
+                        JSONObject()
+                            .put("user_balance_id", balId)
+                            .put("limit", 40)
+                            .put("offset", 0),
+                        version = "1.0",
+                        timeoutMs = 5_000L
+                    )
+                }.getOrNull()
+                val getOptsMsg = getOptsResp?.optJSONObject("msg")
+                if (getOptsMsg != null) {
+                    IqOptionProtocolCodec.parseGetOptionsSettlement(
+                        msgObj = getOptsMsg,
+                        optionId = cleanId,
+                        fallbackStake = stake,
+                        fallbackEntryPrice = fallbackEntryPrice
+                    )?.let {
+                        return@runCatching finalizeSettlement(it)
+                    }
+                }
+            }
+
+            // 5. Query portfolio.get-positions in case position just flipped to closed before entering history
+            val openPosResp = runCatching {
+                sendMessage(
+                    "portfolio.get-positions",
+                    JSONObject()
+                        .put("user_balance_id", balId)
+                        .put("instrument_types", allInstrumentTypes),
+                    version = "2.0",
+                    timeoutMs = 5_000L
+                )
+            }.getOrNull()
+            val openPosArr = openPosResp?.optJSONObject("msg")?.optJSONArray("positions")
+            if (openPosArr != null) {
+                for (i in 0 until openPosArr.length()) {
+                    val pos = openPosArr.optJSONObject(i) ?: continue
+                    if (IqOptionProtocolCodec.positionMatchesOptionId(pos, cleanId)) {
+                        IqOptionProtocolCodec.parsePositionSettlement(cleanId, pos, stake, fallbackEntryPrice)?.let {
+                            return@runCatching finalizeSettlement(it)
                         }
                     }
                 }
             }
-            return@runCatching null
         }
 
-        val numericId = optionId.toLongOrNull()
-        val body = JSONObject().apply {
-            if (numericId != null) put("option_id", numericId) else put("option_id", optionId)
-        }
-        val resp = sendMessage("binary-options.get-option", body, version = "1.0")
-        val msgObj = resp.optJSONObject("msg") ?: return@runCatching null
-        val settled = IqOptionProtocolCodec.parseOptionSettlement(msgObj, stake, fallbackEntryPrice)
-        if (settled != null) {
-            refreshPracticeBalance()
-        }
-        settled
-    }
-
-    private fun parseDigitalPositionSettlement(
-        optionId: String,
-        pos: JSONObject,
-        fallbackStake: Double,
-        fallbackEntryPrice: Double
-    ): IqOptionSettlement? {
-        val status = pos.optString("status", "").lowercase()
-        if (status != "closed") return null
-        val invest = pos.optDouble("invest", Double.NaN).takeIf { !it.isNaN() && it > 0.0 } ?: fallbackStake
-        val closeProfit = pos.optDouble("close_profit", Double.NaN)
-        val rawPnl = when {
-            !closeProfit.isNaN() -> closeProfit - invest
-            !pos.optDouble("pnl", Double.NaN).isNaN() -> pos.optDouble("pnl", 0.0)
-            else -> 0.0
-        }
-        val roundedPnl = (rawPnl * 100.0).roundToLong() / 100.0
-        val openQ = pos.optDouble("open_quote", Double.NaN).takeIf { !it.isNaN() && it > 0.0 } ?: fallbackEntryPrice
-        val closeQ = pos.optDouble("close_quote", Double.NaN).takeIf { !it.isNaN() && it > 0.0 } ?: openQ
-        return IqOptionSettlement(
-            optionId = optionId,
-            won = roundedPnl >= 0.0,
-            isDraw = kotlin.math.abs(roundedPnl) < 0.01,
-            pnl = roundedPnl,
-            entryPrice = openQ,
-            exitPrice = closeQ
-        )
+        null
     }
 
     suspend fun queryPersistedOrderSettlement(
         optionId: String,
         stake: Double,
         fallbackEntryPrice: Double
-    ): Result<IqOptionSettlement?> = runCatching {
-        queryOptionResult(optionId, stake, fallbackEntryPrice).getOrNull()?.let {
-            return@runCatching it
-        }
-        if (!isConnected) return@runCatching null
-
-        // Fallback across restarts where in-memory digitalOrderMap is empty: inspect recent Digital history too.
-        val balId = practiceBalanceId
-        if (balId != null) {
-            val histResp = runCatching {
-                sendMessage(
-                    "portfolio.get-history-positions",
-                    JSONObject()
-                        .put("user_balance_id", balId)
-                        .put("instrument_types", JSONArray().put("digital-option"))
-                        .put("limit", 25),
-                    version = "2.0",
-                    timeoutMs = 6_000L
-                )
-            }.getOrNull()
-            val posArr = histResp?.optJSONObject("msg")?.optJSONArray("positions")
-            if (posArr != null) {
-                for (i in 0 until posArr.length()) {
-                    val pos = posArr.optJSONObject(i) ?: continue
-                    val extId = pos.opt("external_id")?.toString()
-                    val pid = pos.opt("id")?.toString()
-                    val orderIds = pos.optJSONObject("raw_event")?.optJSONArray("order_ids")?.toString().orEmpty()
-                    if (extId == optionId || pid == optionId || orderIds.contains(optionId)) {
-                        parseDigitalPositionSettlement(optionId, pos, stake, fallbackEntryPrice)?.let {
-                            refreshPracticeBalance()
-                            return@runCatching it
-                        }
-                    }
-                }
-            }
-        }
-        null
-    }
+    ): Result<IqOptionSettlement?> = queryOptionResult(optionId, stake, fallbackEntryPrice)
 
     fun pingKeepAlive(): Boolean {
         val ws = webSocket ?: return false
@@ -1678,6 +1969,7 @@ class IqOptionDirectClient(
         isConnected = false
         currentSsid = ""
         practiceBalanceId = null
+        iqUserId = null
         currentSessionId = ""
         initSnapshot = null
         serverClockOffsetMs = 0L

@@ -643,6 +643,40 @@ data class WalkForwardFoldResult(
     val maxDrawdown: Double
 )
 
+enum class BacktestDataSourceMode(val id: String, val labelTh: String) {
+    AUTO_IQ_THEN_CACHE("AUTO", "Auto (IQ Option -> Cache -> Sim)"),
+    IQ_OPTION_HISTORICAL("IQ_HISTORICAL", "IQ Option Historical Only"),
+    LOCAL_CACHED_CANDLES("ROOM_CACHE", "Room Cached History")
+}
+
+enum class CustomIndicatorRule(val id: String, val label: String) {
+    EMA_CROSS_TREND("ema_cross", "EMA Fast/Slow"),
+    RSI_ZONE("rsi_zone", "RSI Oversold/Overbought"),
+    MACD_MOMENTUM("macd_momentum", "MACD Momentum"),
+    BOLLINGER_REVERSION("bb_reversion", "Bollinger Bands"),
+    ADX_TREND_FILTER("adx_trend", "ADX Trend (+DI/-DI)"),
+    STOCHASTIC_CROSS("stoch_cross", "Stochastic %K/%D")
+}
+
+enum class CustomRuleCombinator(val id: String, val label: String) {
+    MAJORITY_VOTE("majority", "Majority Vote"),
+    ALL_REQUIRED("all_required", "All Selected Agree"),
+    SIGNAL_ENGINE_CONFIDENCE("signal_confidence", "Signal Engine Confidence")
+}
+
+data class CustomBacktestStrategySpec(
+    val strategyConfig: StrategyConfig = StrategyConfig(),
+    val enabledRules: Set<CustomIndicatorRule> = setOf(
+        CustomIndicatorRule.EMA_CROSS_TREND,
+        CustomIndicatorRule.RSI_ZONE,
+        CustomIndicatorRule.MACD_MOMENTUM
+    ),
+    val combinator: CustomRuleCombinator = CustomRuleCombinator.MAJORITY_VOTE,
+    val adxMinThreshold: Double = 18.0,
+    val expiryBars: Int = 1,
+    val payoutRate: Double = 0.85
+)
+
 data class BacktestReport(
     val instrument: String,
     val timeframe: String,
@@ -665,7 +699,17 @@ data class BacktestReport(
     val walkForwardFolds: List<WalkForwardFoldResult> = emptyList(),
     val outOfSamplePassed: Boolean = true,
     val regimeBreakdown: List<PerformanceBreakdownRow> = emptyList(),
-    val validationSummary: String = ""
+    val validationSummary: String = "",
+    val maxDrawdownPct: Double = 0.0,
+    val avgWin: Double = 0.0,
+    val avgLoss: Double = 0.0,
+    val maxConsecutiveWins: Int = 0,
+    val maxConsecutiveLosses: Int = 0,
+    val recoveryFactor: Double = 0.0,
+    val returnOnCapitalPct: Double = 0.0,
+    val initialCapital: Double = 500.0,
+    val dataSourceSummary: String = "",
+    val testedParametersSummary: String = ""
 )
 
 enum class DiagnosticCheckStatus(val label: String) {

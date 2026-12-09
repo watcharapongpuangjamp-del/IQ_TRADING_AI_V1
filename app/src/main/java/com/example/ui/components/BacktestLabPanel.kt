@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -17,12 +18,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Science
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -30,22 +34,30 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.engine.LocalBacktestEngine
 import com.example.engine.LocalStrategySelectorEngine
 import com.example.model.AutoBacktestGateStatus
+import com.example.model.BacktestDataSourceMode
 import com.example.model.BacktestReport
+import com.example.model.CustomBacktestStrategySpec
+import com.example.model.CustomIndicatorRule
+import com.example.model.CustomRuleCombinator
 import com.example.model.SUPPORTED_INSTRUMENTS
+import com.example.model.StrategyConfig
 import com.example.model.Timeframe
 import com.example.ui.theme.LocalTradingColors
 import kotlin.math.abs
@@ -61,15 +73,93 @@ fun BacktestLabPanel(
     isBusy: Boolean,
     onRunBacktest: (instrument: String, timeframe: Timeframe, strategyId: String, stakeAmount: Double) -> Unit,
     autoBacktestGate: AutoBacktestGateStatus? = null,
+    activeStrategy: StrategyConfig = StrategyConfig(),
+    iqOptionConnected: Boolean = false,
+    onRunCustomBacktest: (
+        instrument: String,
+        timeframe: Timeframe,
+        customSpec: CustomBacktestStrategySpec,
+        stakeAmount: Double,
+        lookbackBars: Int,
+        dataSourceMode: BacktestDataSourceMode
+    ) -> Unit = { inst, tf, _, stake, _, _ ->
+        onRunBacktest(inst, tf, LocalBacktestEngine.CUSTOM_STRATEGY_ID, stake)
+    },
+    onRunBuiltInBacktest: (
+        instrument: String,
+        timeframe: Timeframe,
+        strategyId: String,
+        stakeAmount: Double,
+        lookbackBars: Int,
+        dataSourceMode: BacktestDataSourceMode
+    ) -> Unit = { inst, tf, id, stake, _, _ ->
+        onRunBacktest(inst, tf, id, stake)
+    },
+    onSaveCustomStrategy: (StrategyConfig) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
-    val catalog = remember { LocalStrategySelectorEngine.listCatalogIdsAndNames() }
+    val catalog = remember {
+        listOf(LocalBacktestEngine.CUSTOM_STRATEGY_ID to "Custom Strategy") +
+            LocalStrategySelectorEngine.listCatalogIdsAndNames()
+    }
 
     var selectedInstrument by remember(defaultInstrument) { mutableStateOf(defaultInstrument) }
     var selectedTimeframe by remember { mutableStateOf(Timeframe.M1) }
-    var selectedStrategyId by remember { mutableStateOf(catalog.first().first) }
+    var selectedStrategyId by remember { mutableStateOf(LocalBacktestEngine.CUSTOM_STRATEGY_ID) }
+    var dataSourceMode by remember { mutableStateOf(BacktestDataSourceMode.AUTO_IQ_THEN_CACHE) }
+    var lookbackBars by remember { mutableIntStateOf(360) }
     var stakeAmount by remember(defaultStake) { mutableDoubleStateOf(defaultStake.coerceIn(5.0, 250.0)) }
+
+    // Editable custom strategy parameters initialized from activeStrategy
+    var customName by remember(activeStrategy.id, activeStrategy.updatedAtMillis) {
+        mutableStateOf(activeStrategy.name.ifBlank { "My Custom Strategy" })
+    }
+    var emaFast by remember(activeStrategy.id, activeStrategy.updatedAtMillis) { mutableIntStateOf(activeStrategy.emaFast) }
+    var emaSlow by remember(activeStrategy.id, activeStrategy.updatedAtMillis) { mutableIntStateOf(activeStrategy.emaSlow) }
+    var rsiPeriod by remember(activeStrategy.id, activeStrategy.updatedAtMillis) { mutableIntStateOf(activeStrategy.rsiPeriod) }
+    var rsiOversold by remember(activeStrategy.id, activeStrategy.updatedAtMillis) { mutableIntStateOf(activeStrategy.rsiOversold) }
+    var rsiOverbought by remember(activeStrategy.id, activeStrategy.updatedAtMillis) { mutableIntStateOf(activeStrategy.rsiOverbought) }
+    var bbPeriod by remember(activeStrategy.id, activeStrategy.updatedAtMillis) { mutableIntStateOf(activeStrategy.bbPeriod) }
+    var bbStdDev by remember(activeStrategy.id, activeStrategy.updatedAtMillis) { mutableDoubleStateOf(activeStrategy.bbStdDev) }
+    var minConfidence by remember(activeStrategy.id, activeStrategy.updatedAtMillis) { mutableIntStateOf(activeStrategy.minConfidence) }
+    var expiryBars by remember { mutableIntStateOf(1) }
+    var adxMinThreshold by remember { mutableDoubleStateOf(18.0) }
+    var selectedCombinator by remember { mutableStateOf(CustomRuleCombinator.MAJORITY_VOTE) }
+    var enabledRules by remember {
+        mutableStateOf(
+            setOf(
+                CustomIndicatorRule.EMA_CROSS_TREND,
+                CustomIndicatorRule.RSI_ZONE,
+                CustomIndicatorRule.MACD_MOMENTUM
+            )
+        )
+    }
+
+    fun buildCustomSpec(): CustomBacktestStrategySpec {
+        val cleanCfg = activeStrategy.copy(
+            name = customName.trim().ifBlank { "Custom Strategy" },
+            instrument = selectedInstrument,
+            timeframe = selectedTimeframe.code,
+            tradeAmount = stakeAmount,
+            expirySeconds = selectedTimeframe.defaultExpirySec * expiryBars,
+            rsiPeriod = rsiPeriod.coerceIn(5, 35),
+            rsiOversold = rsiOversold.coerceIn(10, 45),
+            rsiOverbought = rsiOverbought.coerceIn(55, 90),
+            emaFast = emaFast.coerceIn(3, 30),
+            emaSlow = emaSlow.coerceAtLeast(emaFast + 2).coerceAtMost(120),
+            bbPeriod = bbPeriod.coerceIn(10, 50),
+            bbStdDev = bbStdDev.coerceIn(1.0, 3.5),
+            minConfidence = minConfidence.coerceIn(50, 95)
+        )
+        return CustomBacktestStrategySpec(
+            strategyConfig = cleanCfg,
+            enabledRules = enabledRules.ifEmpty { setOf(CustomIndicatorRule.EMA_CROSS_TREND) },
+            combinator = selectedCombinator,
+            adxMinThreshold = adxMinThreshold,
+            expiryBars = expiryBars
+        )
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -88,25 +178,72 @@ fun BacktestLabPanel(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Science,
-                        contentDescription = "Walk-Forward Backtest Lab",
-                        tint = tradingColors.cyan
-                    )
-                    Column {
-                        Text(
-                            text = "Walk-Forward Backtesting Lab",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = tradingColors.cyan,
-                            fontWeight = FontWeight.Bold
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Science,
+                            contentDescription = "Walk-Forward Backtest Lab",
+                            tint = tradingColors.cyan
                         )
+                        Column {
+                            Text(
+                                text = "Historical IQ Option Backtest Lab",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = tradingColors.cyan,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "ทดสอบกลยุทธ์เทคนิคแบบ Zero Look-Ahead กับข้อมูลย้อนหลัง IQ Option และ Room SQLite",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    val iqColor = if (iqOptionConnected) tradingColors.bullish else tradingColors.warning
+                    Surface(
+                        color = iqColor.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, iqColor.copy(alpha = 0.45f))
+                    ) {
                         Text(
-                            text = "จำลองย้อนหลังแบบ Zero Look-Ahead (คำนวณเฉพาะแท่งปิดถึง t แล้วปิดผลที่ t+1)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = if (iqOptionConnected) "IQ WS LIVE" else "OFFLINE CACHE",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = iqColor,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                Text(
+                    text = "แหล่งข้อมูลย้อนหลัง (Historical Source)",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    BacktestDataSourceMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = dataSourceMode == mode,
+                            onClick = { dataSourceMode = mode },
+                            label = { Text(mode.labelTh, style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = tradingColors.cyanContainer,
+                                selectedLabelColor = tradingColors.cyan
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("backtest_source_${mode.id}")
                         )
                     }
                 }
@@ -120,7 +257,7 @@ fun BacktestLabPanel(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    SUPPORTED_INSTRUMENTS.take(5).forEach { spec ->
+                    SUPPORTED_INSTRUMENTS.take(6).forEach { spec ->
                         FilterChip(
                             selected = selectedInstrument == spec.symbol,
                             onClick = { selectedInstrument = spec.symbol },
@@ -134,11 +271,22 @@ fun BacktestLabPanel(
                     }
                 }
 
-                Text(
-                    text = "Timeframe",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Timeframe & Lookback Bars",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "${selectedTimeframe.code} • $lookbackBars แท่ง",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tradingColors.cyan
+                    )
+                }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -155,6 +303,20 @@ fun BacktestLabPanel(
                             modifier = Modifier.heightIn(min = 48.dp)
                         )
                     }
+                    listOf(120, 240, 360, 500).forEach { bars ->
+                        FilterChip(
+                            selected = lookbackBars == bars,
+                            onClick = { lookbackBars = bars },
+                            label = { Text("${bars}b", style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = tradingColors.warningContainer,
+                                selectedLabelColor = tradingColors.warning
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("backtest_bars_$bars")
+                        )
+                    }
                 }
 
                 Text(
@@ -167,10 +329,15 @@ fun BacktestLabPanel(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     catalog.forEach { (id, name) ->
+                        val chipLabel = if (id == LocalBacktestEngine.CUSTOM_STRATEGY_ID) {
+                            "Custom: ${customName.take(18)}"
+                        } else {
+                            name
+                        }
                         FilterChip(
                             selected = selectedStrategyId == id,
                             onClick = { selectedStrategyId = id },
-                            label = { Text(name, style = MaterialTheme.typography.labelSmall) },
+                            label = { Text(chipLabel, style = MaterialTheme.typography.labelSmall) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = tradingColors.bullishContainer,
                                 selectedLabelColor = tradingColors.bullish
@@ -179,6 +346,178 @@ fun BacktestLabPanel(
                                 .heightIn(min = 48.dp)
                                 .testTag("backtest_strategy_$id")
                         )
+                    }
+                }
+
+                AnimatedVisibility(visible = selectedStrategyId == LocalBacktestEngine.CUSTOM_STRATEGY_ID) {
+                    Surface(
+                        color = tradingColors.surfaceCanvas,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, tradingColors.bullish.copy(alpha = 0.4f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("custom_strategy_builder_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = "Custom Technical Indicators",
+                                    tint = tradingColors.bullish
+                                )
+                                Text(
+                                    text = "Custom Technical Strategy Builder",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = tradingColors.bullish
+                                )
+                            }
+
+                            OutlinedTextField(
+                                value = customName,
+                                onValueChange = { if (it.length <= 60) customName = it },
+                                label = { Text("ชื่อกลยุทธ์ของคุณ") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("backtest_custom_name_input")
+                            )
+
+                            Text(
+                                text = "กฎสัญญาณเทคนิคที่เปิดใช้งาน (คลิกเพื่อเปิด/ปิด)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                CustomIndicatorRule.entries.forEach { rule ->
+                                    val active = rule in enabledRules
+                                    FilterChip(
+                                        selected = active,
+                                        onClick = {
+                                            enabledRules = if (active && enabledRules.size > 1) {
+                                                enabledRules - rule
+                                            } else {
+                                                enabledRules + rule
+                                            }
+                                        },
+                                        label = { Text(rule.label, style = MaterialTheme.typography.labelSmall) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = tradingColors.bullishContainer,
+                                            selectedLabelColor = tradingColors.bullish
+                                        ),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("custom_rule_${rule.id}")
+                                    )
+                                }
+                            }
+
+                            Text(
+                                text = "ตรรกะการรวมสัญญาณ (Rule Combinator) & Expiry",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                CustomRuleCombinator.entries.forEach { comb ->
+                                    FilterChip(
+                                        selected = selectedCombinator == comb,
+                                        onClick = { selectedCombinator = comb },
+                                        label = { Text(comb.label, style = MaterialTheme.typography.labelSmall) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = tradingColors.cyanContainer,
+                                            selectedLabelColor = tradingColors.cyan
+                                        ),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("custom_combinator_${comb.id}")
+                                    )
+                                }
+                                listOf(1, 2, 3, 5).forEach { bars ->
+                                    FilterChip(
+                                        selected = expiryBars == bars,
+                                        onClick = { expiryBars = bars },
+                                        label = { Text("Exp ${bars}b", style = MaterialTheme.typography.labelSmall) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = tradingColors.warningContainer,
+                                            selectedLabelColor = tradingColors.warning
+                                        ),
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    )
+                                }
+                            }
+
+                            BacktestSliderRow(
+                                label = "EMA Fast / Slow",
+                                valueText = "$emaFast / $emaSlow",
+                                value = emaFast.toFloat(),
+                                range = 3f..25f,
+                                onValueChange = {
+                                    emaFast = it.roundToInt()
+                                    if (emaSlow <= emaFast + 1) emaSlow = emaFast + 8
+                                }
+                            )
+                            BacktestSliderRow(
+                                label = "EMA Slow",
+                                valueText = "$emaSlow",
+                                value = emaSlow.toFloat(),
+                                range = (emaFast + 4).toFloat().coerceAtMost(80f)..100f,
+                                onValueChange = { emaSlow = it.roundToInt() }
+                            )
+                            BacktestSliderRow(
+                                label = "RSI Period ($rsiPeriod) • OS $rsiOversold / OB $rsiOverbought",
+                                valueText = "$rsiOversold / $rsiOverbought",
+                                value = rsiOversold.toFloat(),
+                                range = 15f..42f,
+                                onValueChange = {
+                                    rsiOversold = it.roundToInt()
+                                    rsiOverbought = (100 - rsiOversold).coerceIn(58, 85)
+                                }
+                            )
+                            BacktestSliderRow(
+                                label = "Bollinger Bands (${bbPeriod} / ${String.format("%.1f", bbStdDev)})",
+                                valueText = String.format("%.1f", bbStdDev),
+                                value = bbStdDev.toFloat(),
+                                range = 1.2f..3.2f,
+                                onValueChange = { bbStdDev = ((it * 10).roundToInt() / 10.0) }
+                            )
+                            BacktestSliderRow(
+                                label = "ADX Min Filter / Min Confidence",
+                                valueText = "ADX ${adxMinThreshold.roundToInt()} • Conf $minConfidence%",
+                                value = minConfidence.toFloat(),
+                                range = 50f..90f,
+                                onValueChange = { minConfidence = it.roundToInt() }
+                            )
+
+                            OutlinedButton(
+                                onClick = {
+                                    onSaveCustomStrategy(buildCustomSpec().strategyConfig)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, tradingColors.bullish.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("save_custom_backtest_strategy_button")
+                            ) {
+                                Text(
+                                    text = "บันทึกค่า Custom นี้เป็นกลยุทธ์หลัก (SQLite)",
+                                    color = tradingColors.bullish,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -209,12 +548,25 @@ fun BacktestLabPanel(
 
                 Button(
                     onClick = {
-                        onRunBacktest(
-                            selectedInstrument,
-                            selectedTimeframe,
-                            selectedStrategyId,
-                            stakeAmount
-                        )
+                        if (selectedStrategyId == LocalBacktestEngine.CUSTOM_STRATEGY_ID) {
+                            onRunCustomBacktest(
+                                selectedInstrument,
+                                selectedTimeframe,
+                                buildCustomSpec(),
+                                stakeAmount,
+                                lookbackBars,
+                                dataSourceMode
+                            )
+                        } else {
+                            onRunBuiltInBacktest(
+                                selectedInstrument,
+                                selectedTimeframe,
+                                selectedStrategyId,
+                                stakeAmount,
+                                lookbackBars,
+                                dataSourceMode
+                            )
+                        }
                     },
                     enabled = !isBusy,
                     colors = ButtonDefaults.buttonColors(
@@ -228,7 +580,11 @@ fun BacktestLabPanel(
                         .testTag("run_backtest_button")
                 ) {
                     Text(
-                        text = if (isBusy) "กำลังประมวลผล Walk-Forward..." else "รัน Walk-Forward Backtest",
+                        text = when {
+                            isBusy -> "กำลังดึงข้อมูล & ประมวลผล Backtest..."
+                            selectedStrategyId == LocalBacktestEngine.CUSTOM_STRATEGY_ID -> "รัน Backtest กลยุทธ์ปรับแต่ง"
+                            else -> "รัน Walk-Forward Backtest"
+                        },
                         fontWeight = FontWeight.Bold
                     )
                 }
@@ -289,6 +645,36 @@ fun BacktestLabPanel(
 }
 
 @Composable
+private fun BacktestSliderRow(
+    label: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit
+) {
+    val tradingColors = LocalTradingColors.current
+    Column {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface)
+            Text(valueText, style = MaterialTheme.typography.labelSmall, color = tradingColors.cyan, fontWeight = FontWeight.Bold)
+        }
+        Slider(
+            value = value.coerceIn(range.start, range.endInclusive),
+            onValueChange = onValueChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = tradingColors.bullish,
+                activeTrackColor = tradingColors.bullish,
+                inactiveTrackColor = tradingColors.cardBorder
+            )
+        )
+    }
+}
+
+@Composable
 private fun BacktestResultsCard(report: BacktestReport) {
     val tradingColors = LocalTradingColors.current
     val netPositive = report.netPnl >= 0.0
@@ -319,27 +705,93 @@ private fun BacktestResultsCard(report: BacktestReport) {
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "${report.sourceLabel} • ตรวจ ${report.barsEvaluated} แท่ง • ${report.totalTrades} ไม้",
+                        text = report.dataSourceSummary.ifBlank {
+                            "${report.sourceLabel} • ตรวจ ${report.barsEvaluated} แท่ง • ${report.totalTrades} ไม้"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (report.testedParametersSummary.isNotBlank()) {
+                        Text(
+                            text = report.testedParametersSummary,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tradingColors.cyan
+                        )
+                    }
                 }
-                Text(
-                    text = "${if (netPositive) "+" else "-"}$${String.format("%.2f", abs(report.netPnl))}",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = netColor,
-                    fontWeight = FontWeight.Bold
-                )
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "${if (netPositive) "+" else "-"}$${String.format("%.2f", abs(report.netPnl))}",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = netColor,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "ROI ${String.format("%+.1f%%", report.returnOnCapitalPct)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = netColor
+                    )
+                }
             }
 
-            // Metrics strip
+            // Primary Performance Metrics Row 1: Win Rate, Profit Factor, Max Drawdown
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                BacktestStatCell("Win Rate", "${String.format("%.1f%%", report.winRatePct)} (${report.wins}/${report.totalTrades})", tradingColors.cyan, Modifier.weight(1f))
-                BacktestStatCell("Profit Factor", String.format("%.2f", report.profitFactor), if (report.profitFactor >= 1.2) tradingColors.bullish else tradingColors.warning, Modifier.weight(1f))
-                BacktestStatCell("Max DD / EV", "$${String.format("%.0f", report.maxDrawdown)} / ${String.format("%+.2f", report.expectancy)}", tradingColors.warning, Modifier.weight(1f))
+                BacktestStatCell(
+                    label = "Win Rate",
+                    value = "${String.format("%.1f%%", report.winRatePct)} (${report.wins}/${report.totalTrades})",
+                    color = tradingColors.cyan,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("backtest_metric_win_rate")
+                )
+                BacktestStatCell(
+                    label = "Profit Factor",
+                    value = String.format("%.2f", report.profitFactor),
+                    color = when {
+                        report.profitFactor >= 1.2 -> tradingColors.bullish
+                        report.profitFactor >= 1.0 -> tradingColors.warning
+                        else -> tradingColors.bearish
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("backtest_metric_profit_factor")
+                )
+                BacktestStatCell(
+                    label = "Max Drawdown",
+                    value = "$${String.format("%.2f", report.maxDrawdown)} (${String.format("%.1f%%", report.maxDrawdownPct)})",
+                    color = tradingColors.bearish,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("backtest_metric_max_drawdown")
+                )
+            }
+
+            // Secondary Performance Metrics Row 2
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                BacktestStatCell(
+                    label = "Expectancy / RF",
+                    value = "${String.format("%+.2f", report.expectancy)} • ${String.format("%.2fx", report.recoveryFactor)}",
+                    color = if (report.expectancy >= 0) tradingColors.bullish else tradingColors.warning,
+                    modifier = Modifier.weight(1f)
+                )
+                BacktestStatCell(
+                    label = "Avg Win / Loss",
+                    value = "+$${String.format("%.1f", report.avgWin)} / -$${String.format("%.1f", report.avgLoss)}",
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                BacktestStatCell(
+                    label = "Max Streaks",
+                    value = "${report.maxConsecutiveWins}W / ${report.maxConsecutiveLosses}L",
+                    color = tradingColors.warning,
+                    modifier = Modifier.weight(1f)
+                )
             }
 
             // Equity Curve Canvas
@@ -541,7 +993,7 @@ private fun BacktestResultsCard(report: BacktestReport) {
 private fun BacktestStatCell(
     label: String,
     value: String,
-    color: androidx.compose.ui.graphics.Color,
+    color: Color,
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current

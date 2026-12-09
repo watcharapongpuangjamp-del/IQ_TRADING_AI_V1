@@ -444,7 +444,19 @@ private fun LocalTradingShell(
                                 onSelectMlModel = viewModel::selectActiveMlModel,
                                 mlCalibrations = mlCalibrations,
                                 onCalibrateLocalMl = { viewModel.calibrateOnDeviceMlModels(true) },
-                                autoBacktestGate = autoBacktestGate
+                                autoBacktestGate = autoBacktestGate,
+                                iqOptionConnected = practiceSession.connected && practiceSession.isRealBrokerSession,
+                                onRunCustomBacktest = viewModel::runCustomStrategyBacktest,
+                                onRunBuiltInBacktest = { inst, tf, id, stake, bars, mode ->
+                                    viewModel.runWalkForwardBacktest(
+                                        instrument = inst,
+                                        timeframe = tf,
+                                        strategyId = id,
+                                        stakeAmount = stake,
+                                        lookbackBars = bars,
+                                        dataSourceMode = mode
+                                    )
+                                }
                             )
                         }
                         composable(NavRoutes.PNL) {

@@ -66,12 +66,13 @@ object PracticeAutoTradeGuard {
         val dailyLossUsed = max(0.0, -(todaySummary?.netPnl ?: 0.0))
         val drawdownUsed = max(todaySummary?.peakDrawdown ?: 0.0, observedPeakDrawdown)
 
-        // Defensive stake scaling when volatility spikes or consecutive losses occurred
+        // Defensive stake scaling when volatility spikes, consecutive losses occurred, or short-window backtest gate hasn't cleared
         val consecutiveLosses = todaySummary?.consecutiveLosses ?: 0
         val defensiveScale = when {
             signal?.regime == MarketRegime.HIGH_VOLATILITY -> 0.5
             consecutiveLosses > 0 -> 0.5
             selectedModule?.healthStatus == StrategyHealthStatus.DEGRADED -> 0.5
+            backtestGateStatus != null && !backtestGateStatus.passed -> 0.5
             else -> 1.0
         }
         val recommendedStake = max(
@@ -175,14 +176,6 @@ object PracticeAutoTradeGuard {
                 false,
                 AutoTradeGuardStatus.RISK_BLOCKED,
                 "ตรวจพบ Model Drift — กรุณาคาลิเบรตหรือสลับโมเดล ML ก่อนรัน Auto-Trade"
-            )
-        }
-
-        if (backtestGateStatus != null && !backtestGateStatus.passed) {
-            return buildDecision(
-                false,
-                AutoTradeGuardStatus.WAIT_SIGNAL,
-                backtestGateStatus.summaryReason
             )
         }
 

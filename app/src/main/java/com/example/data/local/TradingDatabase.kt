@@ -268,6 +268,13 @@ interface TradingDao {
     @Query("SELECT * FROM cached_candles ORDER BY timestampMillis ASC LIMIT 1000")
     suspend fun getRecentCandlesOnce(): List<CachedCandleEntity>
 
+    @Query("SELECT * FROM cached_candles WHERE instrument = :instrument AND timeframe = :timeframe ORDER BY timestampMillis ASC LIMIT :limit")
+    suspend fun getCandlesForInstrumentOnce(
+        instrument: String,
+        timeframe: String,
+        limit: Int = 1000
+    ): List<CachedCandleEntity>
+
     // --- Durable Order Ledger (Idempotency + Reconciliation) ---
     @Query("SELECT * FROM local_order_ledger WHERE userId = :userId ORDER BY createdAtMillis DESC LIMIT 200")
     fun observeOrderLedger(userId: String): Flow<List<LocalOrderLedgerEntity>>

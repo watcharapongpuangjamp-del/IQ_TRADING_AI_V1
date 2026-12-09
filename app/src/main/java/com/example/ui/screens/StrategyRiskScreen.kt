@@ -46,7 +46,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.unit.dp
 import com.example.engine.LocalMlModelEngine
 import com.example.model.AutoBacktestGateStatus
+import com.example.model.BacktestDataSourceMode
 import com.example.model.BacktestReport
+import com.example.model.CustomBacktestStrategySpec
 import com.example.model.LocalMlCalibrationState
 import com.example.model.MlModelSummary
 import com.example.model.RiskPolicy
@@ -91,6 +93,27 @@ fun StrategyRiskScreen(
     mlCalibrations: List<LocalMlCalibrationState> = emptyList(),
     onCalibrateLocalMl: () -> Unit = {},
     autoBacktestGate: AutoBacktestGateStatus? = null,
+    iqOptionConnected: Boolean = false,
+    onRunCustomBacktest: (
+        instrument: String,
+        timeframe: Timeframe,
+        customSpec: CustomBacktestStrategySpec,
+        stakeAmount: Double,
+        lookbackBars: Int,
+        dataSourceMode: BacktestDataSourceMode
+    ) -> Unit = { inst, tf, _, stake, _, _ ->
+        onRunBacktest(inst, tf, com.example.engine.LocalBacktestEngine.CUSTOM_STRATEGY_ID, stake)
+    },
+    onRunBuiltInBacktest: (
+        instrument: String,
+        timeframe: Timeframe,
+        strategyId: String,
+        stakeAmount: Double,
+        lookbackBars: Int,
+        dataSourceMode: BacktestDataSourceMode
+    ) -> Unit = { inst, tf, id, stake, _, _ ->
+        onRunBacktest(inst, tf, id, stake)
+    },
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -355,7 +378,27 @@ fun StrategyRiskScreen(
                             Spacer(Modifier.height(8.dp))
                             OutlinedButton(
                                 onClick = {
-                                    onRunBacktest(instrument, Timeframe.M1, strategy.id, tradeAmount)
+                                    val editedCfg = strategy.copy(
+                                        name = strategyName.ifBlank { "Custom Strategy" },
+                                        instrument = instrument,
+                                        tradeAmount = tradeAmount.coerceIn(1.0, maxTradeAmount),
+                                        rsiPeriod = rsiPeriod,
+                                        rsiOversold = rsiOversold,
+                                        rsiOverbought = rsiOverbought,
+                                        emaFast = emaFast,
+                                        emaSlow = emaSlow.coerceAtLeast(emaFast + 1),
+                                        bbPeriod = bbPeriod,
+                                        bbStdDev = bbStdDev,
+                                        minConfidence = minConfidence
+                                    )
+                                    onRunCustomBacktest(
+                                        instrument,
+                                        Timeframe.fromCode(editedCfg.timeframe),
+                                        CustomBacktestStrategySpec(strategyConfig = editedCfg),
+                                        editedCfg.tradeAmount,
+                                        360,
+                                        BacktestDataSourceMode.AUTO_IQ_THEN_CACHE
+                                    )
                                     selectedTab = 3
                                 },
                                 shape = RoundedCornerShape(12.dp),
@@ -365,7 +408,7 @@ fun StrategyRiskScreen(
                                     .height(50.dp)
                                     .testTag("run_strategy_backtest_button")
                             ) {
-                                Text("ทดสอบ Backtest กลยุทธ์นี้ (SQLite History)", color = tradingColors.cyan, fontWeight = FontWeight.Bold)
+                                Text("ทดสอบ Backtest กลยุทธ์นี้ (IQ Option History)", color = tradingColors.cyan, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -500,7 +543,12 @@ fun StrategyRiskScreen(
                         report = backtestReport,
                         isBusy = isBacktestBusy,
                         onRunBacktest = onRunBacktest,
-                        autoBacktestGate = autoBacktestGate
+                        autoBacktestGate = autoBacktestGate,
+                        activeStrategy = strategy,
+                        iqOptionConnected = iqOptionConnected,
+                        onRunCustomBacktest = onRunCustomBacktest,
+                        onRunBuiltInBacktest = onRunBuiltInBacktest,
+                        onSaveCustomStrategy = onSaveStrategy
                     )
                 }
             }
