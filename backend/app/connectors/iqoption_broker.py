@@ -742,6 +742,8 @@ class IQOptionBrokerConnector(BrokerConnector):
         now = time.time()
         if not force and self._init_snapshot and (now - float(self._init_snapshot.get("fetched_at", 0.0))) < 45.0:
             return self._init_snapshot
+        if force:
+            self._init_snapshot = None
         for ver in ("3.0", "1.0"):
             try:
                 resp = await self._send_message("get-initialization-data", {}, version=ver, timeout=max(self._timeout_seconds, 12.0))
@@ -753,7 +755,7 @@ class IQOptionBrokerConnector(BrokerConnector):
                         return self._init_snapshot
             except Exception:
                 continue
-        return self._init_snapshot
+        return None if force else self._init_snapshot
 
     @staticmethod
     def _parse_init_candidates(msg: Dict[str, Any], now_sec: int) -> List[Dict[str, Any]]:
