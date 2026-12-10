@@ -86,6 +86,7 @@ fun PnLDashboardScreen(
     selectedOrderEvents: List<OrderLifecycleEvent> = emptyList(),
     isReconciling: Boolean = false,
     onReconcileOrders: (String?) -> Unit = {},
+    onForceResolveOrders: () -> Unit = {},
     onSelectBackendOrder: (String) -> Unit = {},
     onClearOrderEvents: () -> Unit = {},
     orderLedger: List<LocalOrderLedgerEntry> = emptyList(),
@@ -282,10 +283,10 @@ fun PnLDashboardScreen(
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Room Order Ledger (${orderLedger.size})",
                             style = MaterialTheme.typography.titleMedium,
@@ -298,19 +299,45 @@ fun PnLDashboardScreen(
                         )
                     }
                     if (unresolvedLocal > 0) {
-                        Button(
-                            onClick = { onReconcileOrders(null) },
-                            enabled = !isReconciling,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = tradingColors.warning,
-                                contentColor = tradingColors.surfaceCanvas
-                            ),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("reconcile_local_ledger_button")
-                        ) {
-                            Text(if (isReconciling) "กำลังตรวจ..." else "Reconcile Ledger", fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                onClick = { onReconcileOrders(null) },
+                                enabled = !isReconciling,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = tradingColors.warning,
+                                    contentColor = tradingColors.surfaceCanvas
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("reconcile_local_ledger_button")
+                            ) {
+                                Text(
+                                    text = if (isReconciling) "กำลังตรวจ..." else "ตรวจผล",
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onForceResolveOrders,
+                                enabled = !isReconciling,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                border = BorderStroke(1.dp, tradingColors.cyan.copy(alpha = 0.6f)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("force_resolve_ledger_button")
+                            ) {
+                                Text(
+                                    text = "ปิดค้าง",
+                                    color = tradingColors.cyan,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
                 }
@@ -351,6 +378,13 @@ fun PnLDashboardScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            if (!entry.lastError.isNullOrBlank()) {
+                                Text(
+                                    text = entry.lastError,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tradingColors.warning
+                                )
+                            }
                         }
                         Text(
                             text = if (entry.lifecycleState == OrderLifecycleState.SETTLED) {
@@ -463,13 +497,14 @@ fun PnLDashboardScreen(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "สมุดบันทึกการเทรด (${filteredTrades.size}/${trades.size})",
                         style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onBackground
+                        color = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.weight(1f)
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
@@ -477,6 +512,7 @@ fun PnLDashboardScreen(
                                 csvExportLauncher.launch("iq_trade_journal_$todayDateKey.csv")
                             },
                             enabled = filteredTrades.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
@@ -488,13 +524,19 @@ fun PnLDashboardScreen(
                                 tint = tradingColors.cyan
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("CSV", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = "CSV",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                         OutlinedButton(
                             onClick = {
                                 jsonExportLauncher.launch("iq_trade_journal_$todayDateKey.json")
                             },
                             enabled = filteredTrades.isNotEmpty(),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
                                 .heightIn(min = 48.dp)
@@ -506,7 +548,12 @@ fun PnLDashboardScreen(
                                 tint = tradingColors.bullish
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("JSON", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = "JSON",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
                 }

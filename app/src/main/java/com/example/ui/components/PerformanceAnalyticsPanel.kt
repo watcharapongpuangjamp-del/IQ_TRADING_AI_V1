@@ -19,9 +19,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -273,16 +273,24 @@ fun PerformanceAnalyticsPanel(
             }
 
             // Breakdown Dimensional Tabs
-            TabRow(
+            ScrollableTabRow(
                 selectedTabIndex = breakdownTab,
                 containerColor = tradingColors.surfaceCanvas,
-                contentColor = tradingColors.cyan
+                contentColor = tradingColors.cyan,
+                edgePadding = 4.dp
             ) {
                 listOf("Strategy", "Regime", "Asset", "Timeframe").forEachIndexed { idx, title ->
                     Tab(
                         selected = breakdownTab == idx,
                         onClick = { breakdownTab = idx },
-                        text = { Text(title, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                        text = {
+                            Text(
+                                text = title,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        },
                         modifier = Modifier.testTag("analytics_breakdown_tab_${title.lowercase()}")
                     )
                 }

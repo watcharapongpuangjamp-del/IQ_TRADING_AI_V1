@@ -67,6 +67,7 @@ import com.example.model.PerformanceAnalyticsReport
 import com.example.model.RiskPolicy
 import com.example.model.SUPPORTED_INSTRUMENTS
 import com.example.model.SelectableMlModel
+import com.example.model.SettlementWatchPhase
 import com.example.model.StrategyConfig
 import com.example.model.StreamTransportMode
 import com.example.model.Timeframe
@@ -103,6 +104,7 @@ fun TerminalScreen(
     onResetReplay: () -> Unit,
     onExitReplay: () -> Unit,
     onReconcileOrders: () -> Unit = {},
+    onForceResolveOrders: () -> Unit = {},
     selectableMlModels: List<SelectableMlModel> = LocalMlModelEngine.BUILTIN_MODELS,
     selectedMlModelId: String = LocalMlModelEngine.MODEL_XGB_ENSEMBLE,
     onSelectMlModel: (String) -> Unit = {},
@@ -275,20 +277,24 @@ fun TerminalScreen(
             }
         }
 
-        // 1a. Unresolved Order Reconciliation Guard Banner
+        // 1a. Unresolved Order Tracking Banner (Non-blocking in Practice)
         if (terminalState.unresolvedOrdersCount > 0) {
             item {
+                val isPractice = mode == ExecutionMode.SIMULATION
                 Surface(
-                    color = tradingColors.warningContainer,
+                    color = if (isPractice) tradingColors.cyanContainer else tradingColors.warningContainer,
                     shape = RoundedCornerShape(16.dp),
-                    border = BorderStroke(1.dp, tradingColors.warning.copy(alpha = 0.7f)),
+                    border = BorderStroke(
+                        1.dp,
+                        (if (isPractice) tradingColors.cyan else tradingColors.warning).copy(alpha = 0.65f)
+                    ),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(
@@ -296,34 +302,65 @@ fun TerminalScreen(
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Text(
-                                text = "พบออเดอร์ค้าง ${terminalState.unresolvedOrdersCount} รายการ (PENDING / UNKNOWN)",
+                                text = if (isPractice) {
+                                    "ติดตามผลออเดอร์ค้าง ${terminalState.unresolvedOrdersCount} รายการ (Practice ปลดล็อกแล้ว)"
+                                } else {
+                                    "พบออเดอร์ค้าง ${terminalState.unresolvedOrdersCount} รายการ (PENDING / UNKNOWN)"
+                                },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
-                                color = tradingColors.warning
+                                color = if (isPractice) tradingColors.cyan else tradingColors.warning
                             )
                             Text(
-                                text = "Risk Gate จะปิดออเดอร์ย้อนหลังผ่าน Reconciliation ก่อนเปิดไม้ใหม่ (ห้ามยิงซ้ำเมื่อ UNKNOWN)",
+                                text = if (isPractice) {
+                                    "สามารถเทรดต่อได้ทันที หรือกดปิดค้างเพื่อประมวลผลจากราคาแท่งเทียน"
+                                } else {
+                                    "Risk Gate จะปิดออเดอร์ย้อนหลังผ่าน Reconciliation ก่อนเปิดไม้ใหม่"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Button(
-                            onClick = onReconcileOrders,
-                            enabled = !terminalState.isReconciling,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = tradingColors.warning,
-                                contentColor = tradingColors.surfaceCanvas
-                            ),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("reconcile_orders_button")
-                        ) {
-                            Text(
-                                text = if (terminalState.isReconciling) "กำลังตรวจ..." else "Reconcile",
-                                fontWeight = FontWeight.Bold
-                            )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                onClick = onReconcileOrders,
+                                enabled = !terminalState.isReconciling,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (isPractice) tradingColors.cyan else tradingColors.warning,
+                                    contentColor = tradingColors.surfaceCanvas
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("reconcile_orders_button")
+                            ) {
+                                Text(
+                                    text = if (terminalState.isReconciling) "กำลังตรวจ..." else "ตรวจผล",
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            if (isPractice) {
+                                OutlinedButton(
+                                    onClick = onForceResolveOrders,
+                                    enabled = !terminalState.isReconciling,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("force_resolve_banner_button")
+                                ) {
+                                    Text(
+                                        text = "ปิดค้าง",
+                                        color = tradingColors.cyan,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -963,6 +1000,112 @@ fun TerminalScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                        }
+                    }
+
+                    // Active Post-Expiry Settlement Watch Countdown Card
+                    val watch = terminalState.activeSettlementWatch
+                    AnimatedVisibility(visible = watch != null) {
+                        if (watch != null) {
+                            val watchAccent = when (watch.phase) {
+                                SettlementWatchPhase.WAITING_EXPIRY -> tradingColors.cyan
+                                SettlementWatchPhase.POLLING_BROKER -> tradingColors.warning
+                                SettlementWatchPhase.CANDLE_FALLBACK -> tradingColors.bullish
+                            }
+                            Surface(
+                                color = tradingColors.surfaceCanvas,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, watchAccent.copy(alpha = 0.65f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("active_settlement_watch_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${watch.instrument} ${watch.direction} • $${String.format("%.2f", watch.stake)}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            val phaseText = if (watch.phase == SettlementWatchPhase.POLLING_BROKER && watch.attemptNumber > 0) {
+                                                "${watch.phase.labelTh} (รอบ ${watch.attemptNumber}/6)"
+                                            } else {
+                                                watch.phase.labelTh
+                                            }
+                                            Text(
+                                                text = phaseText,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = watchAccent
+                                            )
+                                        }
+                                        Surface(
+                                            color = watchAccent.copy(alpha = 0.16f),
+                                            shape = RoundedCornerShape(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "${watch.remainingSec}s",
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = watchAccent,
+                                                modifier = Modifier
+                                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                    .testTag("settlement_countdown_text")
+                                            )
+                                        }
+                                    }
+                                    val progressFraction = when (watch.phase) {
+                                        SettlementWatchPhase.WAITING_EXPIRY -> (1f - (watch.remainingSec.coerceAtMost(60L) / 60f)).coerceIn(0.15f, 0.9f)
+                                        SettlementWatchPhase.POLLING_BROKER -> ((watch.attemptNumber.coerceIn(1, 6)) / 6f).coerceIn(0.2f, 0.95f)
+                                        SettlementWatchPhase.CANDLE_FALLBACK -> 1f
+                                    }
+                                    LinearProgressIndicator(
+                                        progress = { progressFraction },
+                                        color = watchAccent,
+                                        trackColor = tradingColors.cardBorder,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                    )
+                                    if (!watch.brokerOrderId.isNullOrBlank()) {
+                                        Text(
+                                            text = "Ticket #${watch.brokerOrderId} • Entry ${String.format("%.5f", watch.entryPrice)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (terminalState.unresolvedOrdersCount > 0 && mode == ExecutionMode.SIMULATION) {
+                        OutlinedButton(
+                            onClick = onForceResolveOrders,
+                            enabled = !terminalState.isReconciling,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, tradingColors.cyan.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("quick_force_resolve_button")
+                        ) {
+                            Text(
+                                text = "ตรวจผล / ปลดล็อกออเดอร์ค้าง (${terminalState.unresolvedOrdersCount})",
+                                color = tradingColors.cyan,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
 

@@ -30,7 +30,9 @@ import com.example.engine.SignalEngine
 import com.example.engine.SystemDiagnosticsRunner
 import com.example.engine.TechnicalAnalysisEngine
 import com.example.engine.TerminalCommandEngine
+import com.example.model.ActiveSettlementWatch
 import com.example.model.AutoBacktestGateStatus
+import com.example.model.SettlementWatchPhase
 import com.example.model.AutoTradeGuardState
 import com.example.model.AutoTradeGuardStatus
 import com.example.model.BackendHealthState
@@ -116,6 +118,7 @@ import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
+import kotlin.math.abs
 
 sealed interface LocalUiState<out T> {
     data object Loading : LocalUiState<Nothing>
@@ -144,6 +147,7 @@ data class TerminalUiState(
     val isReconciling: Boolean = false,
     val lastOrderCorrelationId: String? = null,
     val lastOrderLifecycleState: OrderLifecycleState? = null,
+    val activeSettlementWatch: ActiveSettlementWatch? = null,
     val strategyReport: StrategySelectionReport? = null,
     val isStrategyBusy: Boolean = false,
     val autoSelectStrategy: Boolean = true,
@@ -411,21 +415,29 @@ class TradingViewModel(
             )
             // Reconcile any leftover ledger entries from previous app process
             val unresolvedOnBoot = localRepository.getUnresolvedOrderLedgerOnce(currentUserId)
-            if (unresolvedOnBoot.isNotEmpty()) {
-                val bootSession = runCatching { credentialVault.practiceSessionFlow.first() }.getOrNull()
+            val bootSession = runCatching { credentialVault.practiceSessionFlow.first() }.getOrNull()
+            if (unresolvedOnBoot.isNotEmpty() && bootSession?.connectionMode != PracticeConnectionMode.IQ_OPTION_DIRECT) {
+                val bootCandles = buildCandlesByInstrumentForUnresolved(unresolvedOnBoot)
                 val reconSummary = orderReconciliationCoordinator.reconcileAllUnresolved(
                     userId = currentUserId,
                     connectionMode = bootSession?.connectionMode ?: PracticeConnectionMode.STANDALONE_ON_DEVICE,
                     iqDirectClient = iqOptionClient,
                     backendClient = backendClient,
                     settings = runCatching { credentialVault.settingsFlow.first() }.getOrDefault(IntegrationSettings()),
-                    backendToken = credentialVault.getBackendToken()
+                    backendToken = credentialVault.getBackendToken(),
+                    candlesByInstrument = bootCandles,
+                    brokerGraceMillis = 20_000L,
+                    onOrderSettled = { _, _, pnl, won ->
+                        updateProfileAndDailySummary(pnl = pnl, won = won)
+                    }
                 )
                 val remaining = localRepository.getUnresolvedOrderLedgerOnce(currentUserId).size
                 _terminalState.update { it.copy(unresolvedOrdersCount = maxOf(remaining, pendingIqTrades.size)) }
                 if (reconSummary.settledCount > 0 || reconSummary.unknownCount > 0) {
                     _snackbarMessage.value = reconSummary.message
                 }
+            } else if (unresolvedOnBoot.isNotEmpty()) {
+                _terminalState.update { it.copy(unresolvedOrdersCount = maxOf(unresolvedOnBoot.size, pendingIqTrades.size)) }
             }
 
             val savedSession = runCatching { credentialVault.practiceSessionFlow.first() }.getOrNull()
@@ -497,6 +509,7 @@ class TradingViewModel(
                                         statusDetail = statusMsg,
                                         isRealBrokerSession = true
                                     )
+                                    iqOptionClient.subscribePositionUpdates()
                                     reconcileUnresolvedIqOrdersInternal(autoTrigger = true)
                                     startMarketStream()
                                 }
@@ -516,8 +529,13 @@ class TradingViewModel(
                                         statusDetail = outcome.message,
                                         isRealBrokerSession = false
                                     )
+                                    if (unresolvedOnBoot.isNotEmpty()) {
+                                        reconcileUnresolvedIqOrdersInternal(autoTrigger = true)
+                                    }
                                 }
                             }
+                        } else if (unresolvedOnBoot.isNotEmpty()) {
+                            reconcileUnresolvedIqOrdersInternal(autoTrigger = true)
                         }
                     }
                     PracticeConnectionMode.STANDALONE_ON_DEVICE -> Unit
@@ -1072,9 +1090,11 @@ class TradingViewModel(
             lastAutoOrderAtMillis = lastAutoOrderAtMillis,
             todayAutoTradesCount = todayAutoTradesCount,
             nowMillis = now,
+            minOrderSpacingMillis = 15_000L,
             mlDriftStatus = mlCalibrations.value.firstOrNull { it.modelId == selectedMlModelId.value }?.driftStatus
                 ?: term.activeModelDriftStatus,
-            backtestGateStatus = _autoBacktestGate.value
+            backtestGateStatus = _autoBacktestGate.value,
+            allowUnknownAndDriftInPractice = (mode == ExecutionMode.SIMULATION)
         )
 
         _terminalState.update { it.copy(autoTradeGuard = guardDecision.guardState) }
@@ -1259,8 +1279,10 @@ class TradingViewModel(
             lastLossTimestampMillis = _terminalState.value.lastLossTimestampMillis,
             lastAutoOrderAtMillis = lastAutoOrderAtMillis,
             todayAutoTradesCount = todayAutoTradesCount,
+            minOrderSpacingMillis = 15_000L,
             mlDriftStatus = activeDriftStatus,
-            backtestGateStatus = _autoBacktestGate.value
+            backtestGateStatus = _autoBacktestGate.value,
+            allowUnknownAndDriftInPractice = (mode == ExecutionMode.SIMULATION)
         )
 
         _terminalState.update {
@@ -1516,20 +1538,30 @@ class TradingViewModel(
             )
             val sessionNow = practiceSession.value
             val isReplayActive = _terminalState.value.replayState?.active == true
-            var preFlightLedger = orderReconciliationCoordinator.canSubmitOrder(currentUserId, idempotencyKey)
+            val allowUnknownInPractice = (mode == ExecutionMode.SIMULATION)
+            var preFlightLedger = orderReconciliationCoordinator.canSubmitOrder(
+                userId = currentUserId,
+                idempotencyKey = idempotencyKey,
+                allowUnknownInPractice = allowUnknownInPractice
+            )
             if (preFlightLedger.isFailure &&
+                !allowUnknownInPractice &&
                 sessionNow.connectionMode == PracticeConnectionMode.IQ_OPTION_DIRECT &&
                 !isReplayActive &&
                 iqOptionClient.isConnected
             ) {
                 reconcileUnresolvedIqOrdersInternal(autoTrigger = true)
-                preFlightLedger = orderReconciliationCoordinator.canSubmitOrder(currentUserId, idempotencyKey)
+                preFlightLedger = orderReconciliationCoordinator.canSubmitOrder(
+                    userId = currentUserId,
+                    idempotencyKey = idempotencyKey,
+                    allowUnknownInPractice = false
+                )
             }
             if (preFlightLedger.isFailure) {
                 finishPipeline(
                     ExecutionStage.IDLE,
                     preFlightLedger.exceptionOrNull()?.localizedMessage
-                        ?: "ป้องกันคำสั่งซ้ำหรือมีออเดอร์ UNKNOWN ค้างตรวจสอบ"
+                        ?: "ป้องกันคำสั่งซ้ำ"
                 )
                 return
             }
@@ -1904,8 +1936,32 @@ class TradingViewModel(
                 )
             )
 
-            _terminalState.update { it.copy(executionStage = ExecutionStage.RESULT_VERIFICATION) }
-            repeat(3) {
+            val localExpiresSec = simExpiresAt / 1000L
+            _terminalState.update {
+                it.copy(
+                    executionStage = ExecutionStage.RESULT_VERIFICATION,
+                    activeSettlementWatch = ActiveSettlementWatch(
+                        orderId = localTradeId,
+                        brokerOrderId = null,
+                        instrument = strategy.instrument,
+                        direction = directionToUse.name,
+                        stake = strategy.tradeAmount,
+                        entryPrice = entryPrice,
+                        expiresAtEpochSec = localExpiresSec,
+                        remainingSec = 3L,
+                        phase = SettlementWatchPhase.WAITING_EXPIRY
+                    )
+                )
+            }
+            for (secLeft in 3 downTo 1) {
+                _terminalState.update { state ->
+                    state.copy(
+                        activeSettlementWatch = state.activeSettlementWatch?.copy(
+                            remainingSec = secLeft.toLong(),
+                            phase = if (secLeft == 1) SettlementWatchPhase.CANDLE_FALLBACK else SettlementWatchPhase.WAITING_EXPIRY
+                        )
+                    )
+                }
                 delay(1000L)
                 val updated = simEngine.nextTick(
                     _terminalState.value.candles,
@@ -1924,7 +1980,7 @@ class TradingViewModel(
             val finalStatus = if (won) TradeStatus.WON else TradeStatus.LOST
             val pnl = if (won) strategy.tradeAmount * spec.payoutRate else -strategy.tradeAmount
 
-            _terminalState.update { it.copy(executionStage = ExecutionStage.TRADE_LOGGING) }
+            _terminalState.update { it.copy(executionStage = ExecutionStage.TRADE_LOGGING, activeSettlementWatch = null) }
             localRepository.settleTrade(localTradeId, exitPrice, finalStatus, pnl)
             orderReconciliationCoordinator.transitionOrderState(
                 orderId = localTradeId,
@@ -2091,59 +2147,121 @@ class TradingViewModel(
     fun reconcileBackendOrders(orderId: String? = null) {
         viewModelScope.launch {
             _terminalState.update { it.copy(isReconciling = true) }
-            val mode = practiceSession.value.connectionMode
-            if (mode == PracticeConnectionMode.IQ_OPTION_DIRECT) {
-                reconcileUnresolvedIqOrdersInternal(autoTrigger = false, targetOrderId = orderId)
-                _terminalState.update { it.copy(isReconciling = false) }
-                return@launch
-            }
-
-            if (mode == PracticeConnectionMode.STANDALONE_ON_DEVICE) {
-                val summary = orderReconciliationCoordinator.reconcileAllUnresolved(
-                    userId = currentUserId,
-                    connectionMode = mode,
-                    candlesByInstrument = mapOf(_terminalState.value.selectedInstrument to _terminalState.value.candles)
-                ) { delta ->
-                    updateProfileAndDailySummary(pnl = delta, won = delta >= 0.0)
+            try {
+                val mode = practiceSession.value.connectionMode
+                if (mode == PracticeConnectionMode.IQ_OPTION_DIRECT) {
+                    reconcileUnresolvedIqOrdersInternal(autoTrigger = false, targetOrderId = orderId)
+                    return@launch
                 }
-                val remaining = localRepository.getUnresolvedOrderLedgerOnce(currentUserId).size
-                _terminalState.update { it.copy(isReconciling = false, unresolvedOrdersCount = remaining) }
-                refreshAutoTradeGuardState()
-                _snackbarMessage.value = summary.message
-                return@launch
-            }
 
-            val baseUrl = integrationSettings.value.backendBaseUrl
-            if (!backendClient.isValidHttpUrl(baseUrl)) {
-                val localSummary = orderReconciliationCoordinator.reconcileAllUnresolved(
-                    userId = currentUserId,
-                    connectionMode = PracticeConnectionMode.STANDALONE_ON_DEVICE
-                )
-                _terminalState.update { it.copy(isReconciling = false) }
-                refreshAutoTradeGuardState()
-                _snackbarMessage.value = if (localSummary.checkedCount > 0) localSummary.message
-                else "กรุณาเชื่อมต่อ FastAPI Backend ก่อนทำ Reconciliation"
-                return@launch
-            }
-            val token = credentialVault.getBackendToken()
-            backendClient.reconcileOrders(baseUrl, token, orderId)
-                .onSuccess { summary ->
-                    refreshBackendExecutionState(baseUrl, token)
+                if (mode == PracticeConnectionMode.STANDALONE_ON_DEVICE) {
+                    val candlesMap = buildCandlesByInstrumentForUnresolved(
+                        localRepository.getUnresolvedOrderLedgerOnce(currentUserId)
+                    )
+                    val summary = orderReconciliationCoordinator.reconcileAllUnresolved(
+                        userId = currentUserId,
+                        connectionMode = mode,
+                        candlesByInstrument = candlesMap,
+                        brokerGraceMillis = 0L,
+                        onOrderSettled = { _, _, pnl, won ->
+                            updateProfileAndDailySummary(pnl = pnl, won = won)
+                            if (!won) {
+                                _terminalState.update { it.copy(lastLossTimestampMillis = System.currentTimeMillis()) }
+                            }
+                        }
+                    )
+                    val remaining = localRepository.getUnresolvedOrderLedgerOnce(currentUserId).size
+                    _terminalState.update { it.copy(unresolvedOrdersCount = remaining) }
                     refreshAutoTradeGuardState()
-                    _snackbarMessage.value = summary.message.ifBlank {
-                        "ตรวจสอบออเดอร์ ${summary.checkedCount} รายการ: ปิดบัญชี ${summary.settledCount} รายการ"
+                    _snackbarMessage.value = summary.message
+                    return@launch
+                }
+
+                val baseUrl = integrationSettings.value.backendBaseUrl
+                if (!backendClient.isValidHttpUrl(baseUrl)) {
+                    val candlesMap = buildCandlesByInstrumentForUnresolved(
+                        localRepository.getUnresolvedOrderLedgerOnce(currentUserId)
+                    )
+                    val localSummary = orderReconciliationCoordinator.reconcileAllUnresolved(
+                        userId = currentUserId,
+                        connectionMode = PracticeConnectionMode.STANDALONE_ON_DEVICE,
+                        candlesByInstrument = candlesMap,
+                        brokerGraceMillis = 0L,
+                        onOrderSettled = { _, _, pnl, won ->
+                            updateProfileAndDailySummary(pnl = pnl, won = won)
+                        }
+                    )
+                    _terminalState.update {
+                        it.copy(unresolvedOrdersCount = localRepository.getUnresolvedOrderLedgerOnce(currentUserId).size)
                     }
+                    refreshAutoTradeGuardState()
+                    _snackbarMessage.value = if (localSummary.checkedCount > 0) localSummary.message
+                    else "กรุณาเชื่อมต่อ FastAPI Backend ก่อนทำ Reconciliation"
+                    return@launch
                 }
-                .onFailure {
-                    _snackbarMessage.value = "Reconciliation ไม่สำเร็จ: ${it.localizedMessage}"
-                }
-            _terminalState.update { it.copy(isReconciling = false) }
+                val token = credentialVault.getBackendToken()
+                backendClient.reconcileOrders(baseUrl, token, orderId)
+                    .onSuccess { summary ->
+                        refreshBackendExecutionState(baseUrl, token)
+                        refreshAutoTradeGuardState()
+                        _snackbarMessage.value = summary.message.ifBlank {
+                            "ตรวจสอบออเดอร์ ${summary.checkedCount} รายการ: ปิดบัญชี ${summary.settledCount} รายการ"
+                        }
+                    }
+                    .onFailure {
+                        _snackbarMessage.value = "Reconciliation ไม่สำเร็จ: ${it.localizedMessage}"
+                    }
+            } finally {
+                _terminalState.update { it.copy(isReconciling = false) }
+            }
         }
+    }
+
+    fun forceUnlockAndSettlePendingOrders() {
+        viewModelScope.launch {
+            _terminalState.update { it.copy(isReconciling = true, isOrderInFlight = false) }
+            try {
+                reconcileUnresolvedIqOrdersInternal(autoTrigger = false, forceCandleFallback = true)
+            } finally {
+                _terminalState.update { it.copy(isReconciling = false, isOrderInFlight = false) }
+            }
+        }
+    }
+
+    private suspend fun buildCandlesByInstrumentForUnresolved(
+        unresolvedEntries: List<LocalOrderLedgerEntry>
+    ): Map<String, List<Candle>> {
+        val result = linkedMapOf<String, List<Candle>>()
+        val currentInst = _terminalState.value.selectedInstrument
+        val currentCandles = _terminalState.value.candles
+        if (currentCandles.isNotEmpty()) {
+            result[currentInst] = currentCandles
+        }
+        val tf = _terminalState.value.selectedTimeframe
+        val distinctInstruments = (unresolvedEntries.map { it.instrument } + pendingIqTrades.values.map { it.instrument }).distinct()
+        for (rawInst in distinctInstruments) {
+            val baseInst = rawInst.substringBefore(" (").trim()
+            if (result.containsKey(rawInst) || result.containsKey(baseInst)) continue
+            val cached = localRepository.getCachedCandlesOnce(baseInst, tf.code, 120)
+            if (cached.isNotEmpty()) {
+                result[rawInst] = cached
+                result[baseInst] = cached
+            } else if (iqOptionClient.isConnected) {
+                val fetched = iqOptionClient.fetchCandles(baseInst, tf.defaultExpirySec, 60).getOrNull()
+                if (!fetched.isNullOrEmpty()) {
+                    localRepository.cacheCandles(baseInst, tf.code, fetched)
+                    result[rawInst] = fetched
+                    result[baseInst] = fetched
+                }
+            }
+        }
+        return result
     }
 
     private suspend fun reconcileUnresolvedIqOrdersInternal(
         autoTrigger: Boolean,
-        targetOrderId: String? = null
+        targetOrderId: String? = null,
+        forceCandleFallback: Boolean = false
     ) {
         if (!iqOptionClient.isConnected) {
             val sess = practiceSession.value
@@ -2161,7 +2279,7 @@ class TradingViewModel(
         val targets = pendingIqTrades.values.toList()
         for (meta in targets) {
             if (targetOrderId != null && meta.localTradeId != targetOrderId && meta.brokerOrderId != targetOrderId) continue
-            if (autoTrigger && targetOrderId == null && serverNowSec < meta.expiresAtSec - 2L) continue
+            if (autoTrigger && targetOrderId == null && !forceCandleFallback && serverNowSec < meta.expiresAtSec - 2L) continue
             val res = iqOptionClient.queryPersistedOrderSettlement(meta.brokerOrderId, meta.amount, meta.entryPrice).getOrNull()
             if (res != null) {
                 settleIqOptionTrade(meta, res)
@@ -2169,29 +2287,38 @@ class TradingViewModel(
             }
         }
 
+        val unresolvedBefore = localRepository.getUnresolvedOrderLedgerOnce(currentUserId)
+        val candlesByInstrument = buildCandlesByInstrumentForUnresolved(unresolvedBefore)
         val ledgerSummary = orderReconciliationCoordinator.reconcileAllUnresolved(
             userId = currentUserId,
             connectionMode = PracticeConnectionMode.IQ_OPTION_DIRECT,
             iqDirectClient = iqOptionClient,
-            candlesByInstrument = mapOf(_terminalState.value.selectedInstrument to _terminalState.value.candles)
+            candlesByInstrument = candlesByInstrument,
+            brokerGraceMillis = if (forceCandleFallback) 0L else 20_000L,
+            onOrderSettled = { entry, _, pnl, won ->
+                pendingIqTrades.remove(entry.orderId)
+                updateProfileAndDailySummary(pnl = pnl, won = won)
+                if (!won) {
+                    _terminalState.update { it.copy(lastLossTimestampMillis = System.currentTimeMillis()) }
+                }
+            }
         )
 
         val staleCleared = localRepository.cancelStaleOpenTrades(
             userId = currentUserId,
             activeTradeIds = pendingIqTrades.keys.toSet(),
-            staleBeforeMillis = System.currentTimeMillis() - 15 * 60_000L
+            staleBeforeMillis = if (forceCandleFallback) System.currentTimeMillis() else System.currentTimeMillis() - 15 * 60_000L
         ).getOrDefault(0)
 
         val remainingUnresolved = localRepository.getUnresolvedOrderLedgerOnce(currentUserId)
         val remainingIds = remainingUnresolved.map { it.orderId }.toSet()
-        // Remove any pendingIqTrades entry whose ledger row is already settled/resolved
         pendingIqTrades.keys.toList().forEach { id ->
             if (id !in remainingIds) {
                 pendingIqTrades.remove(id)
             }
         }
 
-        if (ledgerSummary.settledCount > 0 && iqOptionClient.isConnected) {
+        if ((ledgerSummary.settledCount > 0 || settledCount > 0) && iqOptionClient.isConnected) {
             val balInfo = iqOptionClient.refreshPracticeBalance().getOrNull()
             if (balInfo != null) {
                 localRepository.updateUserBalanceAndMode(
@@ -2213,6 +2340,11 @@ class TradingViewModel(
         _terminalState.update {
             it.copy(
                 unresolvedOrdersCount = unresolvedNow,
+                activeSettlementWatch = if (it.activeSettlementWatch?.orderId != null && !pendingIqTrades.containsKey(it.activeSettlementWatch.orderId)) {
+                    null
+                } else {
+                    it.activeSettlementWatch
+                },
                 lastOrderLifecycleState = if (unresolvedNow == 0 && ledgerSummary.settledCount + settledCount > 0) {
                     OrderLifecycleState.SETTLED
                 } else {
@@ -2227,7 +2359,7 @@ class TradingViewModel(
             _snackbarMessage.value = "ตรวจสอบและปิดบัญชี IQ Option Practice แล้ว $totalSettled รายการ"
         } else if (!autoTrigger) {
             _snackbarMessage.value = when {
-                staleCleared > 0 -> "เคลียร์ออเดอร์ค้างเก่าจากเซสชันก่อนแล้ว $staleCleared รายการ"
+                staleCleared > 0 -> "ปลดล็อกและเคลียร์ออเดอร์ค้างแล้ว $staleCleared รายการ"
                 unresolvedNow > 0 -> "ออเดอร์ค้างตรวจสอบ: $unresolvedNow รายการ (${ledgerSummary.message})"
                 else -> "ไม่พบออเดอร์ IQ Option Practice ที่ค้างอยู่"
             }
@@ -2235,24 +2367,51 @@ class TradingViewModel(
     }
 
     private suspend fun watchIqOptionSettlement(meta: PendingIqTradeMeta) {
-        val waitMs = ((meta.expiresAtSec - iqOptionClient.serverNowEpochSec()) * 1000L).coerceAtLeast(1500L)
-        var remaining = waitMs
-        while (remaining > 0L && pendingIqTrades.containsKey(meta.localTradeId)) {
-            val step = minOf(remaining, 2500L)
-            delay(step)
-            remaining -= step
-            val early = iqOptionClient.queryPersistedOrderSettlement(meta.brokerOrderId, meta.amount, meta.entryPrice).getOrNull()
-            if (early != null) {
-                settleIqOptionTrade(meta, early)
-                return
+        fun updateWatch(remaining: Long, phase: SettlementWatchPhase, attempt: Int = 0) {
+            if (!pendingIqTrades.containsKey(meta.localTradeId)) return
+            _terminalState.update {
+                it.copy(
+                    activeSettlementWatch = ActiveSettlementWatch(
+                        orderId = meta.localTradeId,
+                        brokerOrderId = meta.brokerOrderId,
+                        instrument = meta.instrument,
+                        direction = meta.direction.name,
+                        stake = meta.amount,
+                        entryPrice = meta.entryPrice,
+                        expiresAtEpochSec = meta.expiresAtSec,
+                        remainingSec = remaining.coerceAtLeast(0L),
+                        phase = phase,
+                        attemptNumber = attempt
+                    )
+                )
             }
         }
 
-        // Poll up to 45s post-expiry for IQ Option settlement push or multi-endpoint query
+        var checkCycle = 0
+        while (pendingIqTrades.containsKey(meta.localTradeId)) {
+            val secLeft = meta.expiresAtSec - iqOptionClient.serverNowEpochSec()
+            if (secLeft <= 0L) break
+            updateWatch(secLeft, SettlementWatchPhase.WAITING_EXPIRY)
+            delay(1000L)
+            checkCycle++
+            if (checkCycle % 3 == 0) {
+                val early = iqOptionClient.queryPersistedOrderSettlement(meta.brokerOrderId, meta.amount, meta.entryPrice).getOrNull()
+                if (early != null) {
+                    settleIqOptionTrade(meta, early)
+                    return
+                }
+            }
+        }
+
+        // Poll post-expiry across multi-channel IQ Option APIs (6 attempts * 3s = 18s grace window)
         var reconnectAttempted = false
-        repeat(15) {
+        for (attempt in 1..6) {
             if (!pendingIqTrades.containsKey(meta.localTradeId)) return
-            delay(3000L)
+            for (secWait in 3 downTo 1) {
+                updateWatch(secWait.toLong(), SettlementWatchPhase.POLLING_BROKER, attempt)
+                delay(1000L)
+                if (!pendingIqTrades.containsKey(meta.localTradeId)) return
+            }
             if (!iqOptionClient.isConnected && !reconnectAttempted) {
                 reconnectAttempted = true
                 val sess = practiceSession.value
@@ -2269,15 +2428,57 @@ class TradingViewModel(
             }
         }
 
-        // Fail-closed: mark UNKNOWN so order won't duplicate, while live loop continues background reconciliation
+        // Fallback: settle expired Practice order from verified market candle price so orders never stay stuck UNKNOWN
         if (pendingIqTrades.containsKey(meta.localTradeId)) {
+            updateWatch(0L, SettlementWatchPhase.CANDLE_FALLBACK, 6)
+            val baseInst = meta.instrument.substringBefore(" (").trim()
+            val tf = _terminalState.value.selectedTimeframe
+            val liveCandles = if (_terminalState.value.selectedInstrument == baseInst && _terminalState.value.candles.isNotEmpty()) {
+                _terminalState.value.candles
+            } else {
+                iqOptionClient.fetchCandles(baseInst, tf.defaultExpirySec, 60).getOrNull()
+                    ?: localRepository.getCachedCandlesOnce(baseInst, tf.code, 60).takeIf { it.isNotEmpty() }
+                    ?: _terminalState.value.candles
+            }
+            val exitCandle = liveCandles.firstOrNull { it.timestampMillis >= meta.expiresAtSec * 1000L }
+                ?: liveCandles.lastOrNull()
+            if (exitCandle != null) {
+                val exitPrice = exitCandle.close
+                val isDraw = abs(exitPrice - meta.entryPrice) < 1e-9
+                val won = when (meta.direction) {
+                    TradeDirection.CALL -> exitPrice > meta.entryPrice
+                    TradeDirection.PUT -> exitPrice < meta.entryPrice
+                    TradeDirection.NO_TRADE -> false
+                }
+                val spec = SUPPORTED_INSTRUMENTS.firstOrNull { it.symbol == baseInst } ?: SUPPORTED_INSTRUMENTS.first()
+                val rawPnl = when {
+                    isDraw -> 0.0
+                    won -> kotlin.math.round((meta.amount * spec.payoutRate) * 100.0) / 100.0
+                    else -> -meta.amount
+                }
+                settleIqOptionTrade(
+                    meta = meta,
+                    settlement = IqOptionSettlement(
+                        optionId = meta.brokerOrderId,
+                        won = won || isDraw,
+                        isDraw = isDraw,
+                        pnl = rawPnl,
+                        entryPrice = meta.entryPrice,
+                        exitPrice = exitPrice
+                    ),
+                    fromCandleFallback = true
+                )
+                return
+            }
+
             orderReconciliationCoordinator.transitionOrderState(
                 orderId = meta.localTradeId,
                 state = OrderLifecycleState.UNKNOWN,
-                lastError = "รอการยืนยันผลจาก IQ Option — ระบบจะ Reconcile อัตโนมัติหรือกด Reconcile"
+                lastError = "รอการยืนยันผลจาก IQ Option — กดตรวจผลได้ทันที (ไม่ล็อกการเทรดถัดไป)"
             )
             _terminalState.update {
                 it.copy(
+                    activeSettlementWatch = if (it.activeSettlementWatch?.orderId == meta.localTradeId) null else it.activeSettlementWatch,
                     lastOrderLifecycleState = OrderLifecycleState.UNKNOWN,
                     unresolvedOrdersCount = maxOf(pendingIqTrades.size, 1)
                 )
@@ -2286,7 +2487,11 @@ class TradingViewModel(
         }
     }
 
-    private suspend fun settleIqOptionTrade(meta: PendingIqTradeMeta, settlement: IqOptionSettlement) {
+    private suspend fun settleIqOptionTrade(
+        meta: PendingIqTradeMeta,
+        settlement: IqOptionSettlement,
+        fromCandleFallback: Boolean = false
+    ) {
         if (pendingIqTrades.remove(meta.localTradeId) == null) return
         val finalStatus = if (settlement.won) TradeStatus.WON else TradeStatus.LOST
         localRepository.settleTrade(meta.localTradeId, settlement.exitPrice, finalStatus, settlement.pnl)
@@ -2294,7 +2499,8 @@ class TradingViewModel(
             orderId = meta.localTradeId,
             state = OrderLifecycleState.SETTLED,
             exitPrice = settlement.exitPrice,
-            pnl = settlement.pnl
+            pnl = settlement.pnl,
+            lastError = if (fromCandleFallback) "ปิดผลจากราคาแท่งเทียนหลังหมดเวลารอโบรคเกอร์" else null
         )
 
         val refreshedBal = iqOptionClient.refreshPracticeBalance().getOrNull()?.amount
@@ -2311,15 +2517,17 @@ class TradingViewModel(
             _terminalState.update { it.copy(lastLossTimestampMillis = System.currentTimeMillis()) }
         }
         val remainingLedger = localRepository.getUnresolvedOrderLedgerOnce(currentUserId).size
+        val sourceNote = if (fromCandleFallback) " (ปิดผลจากแท่งเทียน)" else ""
         _terminalState.update {
             it.copy(
+                activeSettlementWatch = if (it.activeSettlementWatch?.orderId == meta.localTradeId) null else it.activeSettlementWatch,
                 unresolvedOrdersCount = maxOf(pendingIqTrades.size, remainingLedger),
                 lastOrderLifecycleState = OrderLifecycleState.SETTLED,
                 executionStage = ExecutionStage.IDLE,
                 lastOrderFeedback = if (settlement.won) {
-                    "ปิดออเดอร์ IQ Option #${meta.brokerOrderId} ชนะ +$${format2(settlement.pnl)}"
+                    "ปิดออเดอร์ IQ Option #${meta.brokerOrderId} ชนะ +$${format2(settlement.pnl)}$sourceNote"
                 } else {
-                    "ปิดออเดอร์ IQ Option #${meta.brokerOrderId} ขาดทุน -$${format2(meta.amount)}"
+                    "ปิดออเดอร์ IQ Option #${meta.brokerOrderId} ขาดทุน -$${format2(meta.amount)}$sourceNote"
                 }
             )
         }
@@ -2360,8 +2568,10 @@ class TradingViewModel(
             lastLossTimestampMillis = term.lastLossTimestampMillis,
             lastAutoOrderAtMillis = lastAutoOrderAtMillis,
             todayAutoTradesCount = todayAutoTradesCount,
+            minOrderSpacingMillis = 15_000L,
             mlDriftStatus = activeCalibration?.driftStatus ?: term.activeModelDriftStatus,
-            backtestGateStatus = _autoBacktestGate.value
+            backtestGateStatus = _autoBacktestGate.value,
+            allowUnknownAndDriftInPractice = (mode == ExecutionMode.SIMULATION)
         )
         _terminalState.update { it.copy(autoTradeGuard = guard.guardState) }
     }
@@ -2606,8 +2816,10 @@ class TradingViewModel(
                         lastLossTimestampMillis = term.lastLossTimestampMillis,
                         lastAutoOrderAtMillis = lastAutoOrderAtMillis,
                         todayAutoTradesCount = todayAutoTradesCount,
+                        minOrderSpacingMillis = 15_000L,
                         mlDriftStatus = activeCalDrift,
-                        backtestGateStatus = _autoBacktestGate.value
+                        backtestGateStatus = _autoBacktestGate.value,
+                        allowUnknownAndDriftInPractice = (mode == ExecutionMode.SIMULATION)
                     )
                     _terminalState.update {
                         it.copy(
@@ -3821,10 +4033,16 @@ class TradingViewModel(
 
     private fun activeOpenTradesCount(): Int {
         val now = System.currentTimeMillis()
-        val staleCutoff = now - 30 * 60_000L
-        return currentTrades().count {
-            it.status == TradeStatus.OPEN.name &&
-                (pendingIqTrades.containsKey(it.id) || it.createdAtMillis >= staleCutoff)
+        val serverNowSec = iqOptionClient.serverNowEpochSec()
+        val localStaleCutoff = now - 3 * 60_000L
+        return currentTrades().count { trade ->
+            if (trade.status != TradeStatus.OPEN.name) return@count false
+            val iqMeta = pendingIqTrades[trade.id]
+            if (iqMeta != null) {
+                serverNowSec <= iqMeta.expiresAtSec + 25L
+            } else {
+                trade.createdAtMillis >= localStaleCutoff
+            }
         }
     }
 

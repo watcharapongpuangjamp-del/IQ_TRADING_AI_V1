@@ -34,6 +34,9 @@ class ExampleRobolectricTest {
   fun resetPracticeAuthState() = kotlinx.coroutines.runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
     com.example.security.SecureCredentialVault(context).clearPracticeSession(clearSavedCredentials = true)
+    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+      com.example.data.local.TradingDatabase.getInstance(context).clearAllTables()
+    }
   }
 
   @Test

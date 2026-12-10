@@ -1044,4 +1044,268 @@ class StandaloneUpgradeUnitTest {
             db.close()
         }
     }
+
+    @Test
+    fun `practice mode allows submission despite UNKNOWN orders and settles overdue orders via candle fallback`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, TradingDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = LocalTradingRepository(db.tradingDao())
+            val coordinator = OrderReconciliationCoordinator(repo)
+            val uid = "local_trader"
+            val oldTs = 1_700_000_000_000L
+
+            // Simulate legacy stuck UNKNOWN order with expiresAtMillis == 0L
+            coordinator.createInitialLedgerEntry(
+                orderId = "iq_14525",
+                userId = uid,
+                idempotencyKey = "idem_14525",
+                instrument = "EUR/USD-OTC (Digital #1)",
+                timeframe = "1m",
+                direction = "CALL",
+                amount = 25.0,
+                executionMode = ExecutionMode.SIMULATION,
+                executionSource = ExecutionSource.MANUAL,
+                entryPrice = 1.0840,
+                expiresAtMillis = 0L
+            )
+            coordinator.transitionOrderState("iq_14525", OrderLifecycleState.UNKNOWN, brokerOrderId = "14525")
+            repo.createTrade(
+                TradeRecord(
+                    id = "iq_14525",
+                    userId = uid,
+                    instrument = "EUR/USD-OTC (Digital #1)",
+                    direction = "CALL",
+                    amount = 25.0,
+                    entryPrice = 1.0840,
+                    status = TradeStatus.OPEN.name,
+                    createdAtMillis = oldTs
+                )
+            )
+
+            // Practice mode unlocks submission despite UNKNOWN ledger entry; strict LIVE keeps blocking
+            assertTrue(coordinator.canSubmitOrder(uid, "practice_next_1", allowUnknownInPractice = true).isSuccess)
+            assertTrue(coordinator.canSubmitOrder(uid, "live_next_1", allowUnknownInPractice = false).isFailure)
+
+            // PracticeAutoTradeGuard stays ARMED even with unresolvedOrdersCount > 0 & DRIFT_DETECTED when allowUnknownAndDriftInPractice = true
+            val signal = SignalAnalysis(
+                instrument = "EUR/USD-OTC",
+                timeframe = "1m",
+                direction = TradeDirection.CALL,
+                calibratedProbability = 0.70,
+                confidenceScore = 80,
+                supportingEvidence = listOf("MACD positive"),
+                contradictingEvidence = emptyList(),
+                regime = MarketRegime.STRONG_TREND,
+                riskAssessment = "OK",
+                explanation = "Ready",
+                expiresAtMillis = System.currentTimeMillis() + 60_000L
+            )
+            val unlockedGuard = PracticeAutoTradeGuard.evaluate(
+                isAuthenticated = true,
+                executionMode = ExecutionMode.SIMULATION,
+                riskPolicy = RiskPolicy(autoTradeEnabled = true, maxTradeAmount = 50.0),
+                todaySummary = null,
+                openExposure = 0.0,
+                activeOpenTradesCount = 0,
+                unresolvedOrdersCount = 4,
+                replayActive = false,
+                isOrderInFlight = false,
+                dataQuality = DataQualitySummary(valid = true, candleCount = 120),
+                strategy = StrategyConfig(tradeAmount = 25.0, minConfidence = 60),
+                selectedModule = null,
+                signal = signal,
+                mtfReport = null,
+                lastLossTimestampMillis = null,
+                lastAutoOrderAtMillis = 0L,
+                mlDriftStatus = DriftStatus.DRIFT_DETECTED,
+                allowUnknownAndDriftInPractice = true
+            )
+            assertTrue(unlockedGuard.shouldExecute)
+            assertEquals(AutoTradeGuardStatus.ARMED, unlockedGuard.guardState.status)
+            assertEquals(12.5, unlockedGuard.guardState.recommendedStake, 1e-6)
+
+            // Reconcile overdue IQ Option order using verified candles even if broker RPC is unreachable
+            val candlesMap = mapOf(
+                "EUR/USD-OTC" to listOf(
+                    Candle(timestampMillis = oldTs + 60_000L, open = 1.0840, high = 1.0852, low = 1.0838, close = 1.0849, volume = 100.0)
+                )
+            )
+            var settledPnl = 0.0
+            var settledCountCallback = 0
+            val iqClient = IqOptionDirectClient()
+            val summary = coordinator.reconcileAllUnresolved(
+                userId = uid,
+                connectionMode = PracticeConnectionMode.IQ_OPTION_DIRECT,
+                iqDirectClient = iqClient,
+                candlesByInstrument = candlesMap,
+                nowMillis = System.currentTimeMillis() + 90_000L,
+                brokerGraceMillis = 20_000L,
+                onOrderSettled = { _, _, pnl, won ->
+                    if (won) settledPnl += pnl
+                    settledCountCallback++
+                }
+            )
+            assertEquals(1, summary.settledCount)
+            assertEquals(1, settledCountCallback)
+            assertEquals(21.25, settledPnl, 1e-6)
+            assertEquals(0, repo.getUnresolvedOrderLedgerOnce(uid).size)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `iq option direct client resolves closed turbo option via get-options-v2 fallback`() = runBlocking {
+        val httpServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        httpServer.createContext("/api/v2/login") { exchange ->
+            val body = """{"code":"success","ssid":"mock_ssid_v2"}""".toByteArray()
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        httpServer.start()
+
+        val wsServerSocket = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val wsThread = kotlin.concurrent.thread(start = true) {
+            wsServerSocket.accept().use { socket ->
+                val input = socket.getInputStream()
+                val output = socket.getOutputStream()
+                val headerBuilder = StringBuilder()
+                while (!headerBuilder.endsWith("\r\n\r\n")) {
+                    val b = input.read()
+                    if (b == -1) break
+                    headerBuilder.append(b.toChar())
+                }
+                val secKeyLine = headerBuilder.toString().lines().firstOrNull {
+                    it.startsWith("Sec-WebSocket-Key:", ignoreCase = true)
+                } ?: ""
+                val wsKey = secKeyLine.substringAfter(":").trim()
+                val accept = java.util.Base64.getEncoder().encodeToString(
+                    java.security.MessageDigest.getInstance("SHA-1")
+                        .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(Charsets.UTF_8))
+                )
+                val upgradeResp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+                output.write(upgradeResp.toByteArray(Charsets.US_ASCII))
+                output.flush()
+
+                fun sendWsText(msg: String) {
+                    val bytes = msg.toByteArray(Charsets.UTF_8)
+                    val header = java.io.ByteArrayOutputStream().apply {
+                        write(0x81)
+                        if (bytes.size <= 125) write(bytes.size)
+                        else {
+                            write(126)
+                            write((bytes.size shr 8) and 0xFF)
+                            write(bytes.size and 0xFF)
+                        }
+                    }
+                    synchronized(output) {
+                        output.write(header.toByteArray())
+                        output.write(bytes)
+                        output.flush()
+                    }
+                }
+
+                fun readWsText(): String? {
+                    val b1 = input.read()
+                    if (b1 == -1 || (b1 and 0x0F) == 0x8) return null
+                    val b2 = input.read()
+                    if (b2 == -1) return null
+                    val masked = (b2 and 0x80) != 0
+                    var len = b2 and 0x7F
+                    if (len == 126) len = (input.read() shl 8) or input.read()
+                    val mask = if (masked) ByteArray(4).also {
+                        var r = 0
+                        while (r < 4) r += input.read(it, r, 4 - r)
+                    } else null
+                    val payload = ByteArray(len)
+                    var read = 0
+                    while (read < len) {
+                        val r = input.read(payload, read, len - read)
+                        if (r == -1) return null
+                        read += r
+                    }
+                    if (mask != null) {
+                        for (i in payload.indices) payload[i] = (payload[i].toInt() xor mask[i % 4].toInt()).toByte()
+                    }
+                    return String(payload, Charsets.UTF_8)
+                }
+
+                while (true) {
+                    val txt = readWsText() ?: break
+                    val req = JSONObject(txt)
+                    val name = req.optString("name", "")
+                    val reqId = req.optString("request_id", "")
+                    when (name) {
+                        "ssid" -> sendWsText("""{"name":"ssid","request_id":"$reqId","msg":true}""")
+                        "sendMessage" -> {
+                            val inner = req.optJSONObject("msg")?.optString("name", "")
+                            when (inner) {
+                                "internal-billing.get-balances" ->
+                                    sendWsText("""{"name":"balances","request_id":"$reqId","msg":[{"id":44444,"type":4,"amount":9500.0,"currency":"USD"}]}""")
+                                "core.get-profile" ->
+                                    sendWsText("""{"name":"profile","request_id":"$reqId","msg":{"result":{"id":99001,"balances":[{"id":44444,"type":4,"amount":9500.0,"currency":"USD"}]}}}""")
+                                "get-initialization-data" ->
+                                    sendWsText("""{"name":"initialization-data","request_id":"$reqId","msg":{"turbo":{"actives":{}},"binary":{"actives":{}}}}""")
+                                "binary-options.get-option", "get-option" ->
+                                    sendWsText("""{"name":"option","request_id":"$reqId","status":4001,"msg":false}""")
+                                "portfolio.get-history-positions" ->
+                                    sendWsText("""{"name":"history-positions","request_id":"$reqId","status":2000,"msg":{"positions":[]}}""")
+                                "portfolio.get-position" ->
+                                    sendWsText("""{"name":"position","request_id":"$reqId","status":4004,"msg":{}}""")
+                                "get-options-v2" ->
+                                    sendWsText(
+                                        """
+                                        {
+                                          "name":"options-v2",
+                                          "request_id":"$reqId",
+                                          "status":2000,
+                                          "msg":{
+                                            "turbo":{
+                                              "closed_options":[
+                                                {
+                                                  "id":555777999,
+                                                  "win":"loose",
+                                                  "amount":25.0,
+                                                  "win_amount":0.0,
+                                                  "value":1.0840,
+                                                  "exp_value":1.0835,
+                                                  "is_closed":true
+                                                }
+                                              ]
+                                            }
+                                          }
+                                        }
+                                        """.trimIndent()
+                                    )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val httpBase = "http://127.0.0.1:${httpServer.address.port}"
+        val client = IqOptionDirectClient(
+            loginUrl = "$httpBase/api/v2/login",
+            verify2faUrl = "$httpBase/api/v2/verify/2fa",
+            wsUrl = "ws://127.0.0.1:${wsServerSocket.localPort}/echo/websocket"
+        )
+        try {
+            val outcome = client.signInAndConnect("trader@iqoption.com", "pw123456")
+            assertTrue(outcome is IqOptionAuthOutcome.Success)
+            val settled = client.queryPersistedOrderSettlement("555777999", stake = 25.0, fallbackEntryPrice = 1.0840).getOrThrow()
+            assertNotNull(settled)
+            assertFalse(settled!!.won)
+            assertEquals(-25.0, settled.pnl, 1e-6)
+            assertEquals(1.0835, settled.exitPrice, 1e-6)
+        } finally {
+            client.disconnect()
+            runCatching { wsServerSocket.close() }
+            runCatching { wsThread.join(1000L) }
+            httpServer.stop(0)
+        }
+    }
 }

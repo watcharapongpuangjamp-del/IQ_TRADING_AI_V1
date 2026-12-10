@@ -446,6 +446,25 @@ enum class ExecutionStage(val stepNumber: Int, val titleTh: String) {
     PERFORMANCE_EVAL(11, "ประเมินผลและแจ้งเตือน")
 }
 
+enum class SettlementWatchPhase(val labelTh: String) {
+    WAITING_EXPIRY("รอครบกำหนดเวลา"),
+    POLLING_BROKER("กำลังดึงผลจาก IQ Option"),
+    CANDLE_FALLBACK("กำลังปิดผลจากแท่งเทียน")
+}
+
+data class ActiveSettlementWatch(
+    val orderId: String,
+    val brokerOrderId: String? = null,
+    val instrument: String,
+    val direction: String,
+    val stake: Double,
+    val entryPrice: Double,
+    val expiresAtEpochSec: Long,
+    val remainingSec: Long,
+    val phase: SettlementWatchPhase = SettlementWatchPhase.WAITING_EXPIRY,
+    val attemptNumber: Int = 0
+)
+
 data class IntegrationSettings(
     val backendBaseUrl: String = "",
     val backendWsUrl: String = "",

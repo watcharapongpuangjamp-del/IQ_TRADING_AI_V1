@@ -13,6 +13,9 @@ import com.example.model.PracticeConnectionMode
 import com.example.model.ReconcileSummary
 import com.example.model.TradeDirection
 import com.example.model.TradeStatus
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import java.util.UUID
 import kotlin.math.abs
 
@@ -36,7 +39,8 @@ class OrderReconciliationCoordinator(
 
     suspend fun canSubmitOrder(
         userId: String,
-        idempotencyKey: String
+        idempotencyKey: String,
+        allowUnknownInPractice: Boolean = false
     ): Result<Unit> {
         val duplicate = repository.getOrderByIdempotencyKey(idempotencyKey)
         if (duplicate != null) {
@@ -44,14 +48,16 @@ class OrderReconciliationCoordinator(
                 IllegalStateException("พบ Idempotency Key ซ้ำ (${duplicate.orderId}) — ป้องกันส่งคำสั่งซ้ำ")
             )
         }
-        val unresolved = repository.getUnresolvedOrderLedgerOnce(userId)
-        val unknownBlocking = unresolved.firstOrNull { it.lifecycleState == OrderLifecycleState.UNKNOWN }
-        if (unknownBlocking != null) {
-            return Result.failure(
-                IllegalStateException(
-                    "คำสั่ง ${unknownBlocking.orderId.take(8)} อยู่สถานะ UNKNOWN — ต้อง Reconcile ก่อนส่งไม้ใหม่"
+        if (!allowUnknownInPractice) {
+            val unresolved = repository.getUnresolvedOrderLedgerOnce(userId)
+            val unknownBlocking = unresolved.firstOrNull { it.lifecycleState == OrderLifecycleState.UNKNOWN }
+            if (unknownBlocking != null) {
+                return Result.failure(
+                    IllegalStateException(
+                        "คำสั่ง ${unknownBlocking.orderId.take(8)} อยู่สถานะ UNKNOWN — ต้อง Reconcile ก่อนส่งไม้ใหม่"
+                    )
                 )
-            )
+            }
         }
         return Result.success(Unit)
     }
@@ -112,6 +118,20 @@ class OrderReconciliationCoordinator(
         )
     }
 
+    private fun resolveCandlesForInstrument(
+        rawInstrument: String,
+        candlesByInstrument: Map<String, List<Candle>>
+    ): List<Candle> {
+        candlesByInstrument[rawInstrument]?.takeIf { it.isNotEmpty() }?.let { return it }
+        val base = rawInstrument.substringBefore(" (").trim()
+        candlesByInstrument[base]?.takeIf { it.isNotEmpty() }?.let { return it }
+        val baseNoOtc = base.removeSuffix("-OTC")
+        candlesByInstrument.entries.firstOrNull { (k, v) ->
+            v.isNotEmpty() && (k.substringBefore(" (").trim() == base || k.substringBefore(" (").removeSuffix("-OTC").trim() == baseNoOtc)
+        }?.value?.let { return it }
+        return emptyList()
+    }
+
     suspend fun reconcileAllUnresolved(
         userId: String,
         connectionMode: PracticeConnectionMode,
@@ -122,7 +142,9 @@ class OrderReconciliationCoordinator(
         candlesByInstrument: Map<String, List<Candle>> = emptyMap(),
         defaultPayoutRate: Double = 0.85,
         nowMillis: Long = System.currentTimeMillis(),
-        onLocalBalanceSettled: suspend (stakeReturnedPlusPnl: Double) -> Unit = {}
+        brokerGraceMillis: Long = 20_000L,
+        onLocalBalanceSettled: suspend (stakeReturnedPlusPnl: Double) -> Unit = {},
+        onOrderSettled: suspend (entry: LocalOrderLedgerEntry, exitPrice: Double, pnl: Double, won: Boolean) -> Unit = { _, _, _, _ -> }
     ): ReconcileSummary {
         val unresolved = repository.getUnresolvedOrderLedgerOnce(userId)
         if (unresolved.isEmpty()) {
@@ -134,6 +156,27 @@ class OrderReconciliationCoordinator(
                 failedCount = 0,
                 message = "ไม่พบคำสั่ง PENDING หรือ UNKNOWN ที่ค้างตรวจสอบ"
             )
+        }
+
+        // Concurrently query IQ Option settlements for all broker-backed entries so N orders resolve in ~3s instead of N*20s
+        val iqQueryResults = if (iqDirectClient != null && connectionMode != PracticeConnectionMode.HYBRID_BACKEND) {
+            coroutineScope {
+                unresolved.filter { !it.brokerOrderId.isNullOrBlank() }
+                    .map { entry ->
+                        async {
+                            val settled = iqDirectClient.queryPersistedOrderSettlement(
+                                optionId = entry.brokerOrderId!!,
+                                stake = entry.amount,
+                                fallbackEntryPrice = entry.entryPrice
+                            ).getOrNull()
+                            entry.orderId to settled
+                        }
+                    }
+                    .awaitAll()
+                    .toMap()
+            }
+        } else {
+            emptyMap()
         }
 
         var settledCount = 0
@@ -185,12 +228,7 @@ class OrderReconciliationCoordinator(
                 }
 
                 !brokerId.isNullOrBlank() && iqDirectClient != null -> {
-                    val settledOpt = iqDirectClient.queryPersistedOrderSettlement(
-                        optionId = brokerId,
-                        stake = entry.amount,
-                        fallbackEntryPrice = entry.entryPrice
-                    ).getOrNull()
-
+                    val settledOpt = iqQueryResults[entry.orderId]
                     if (settledOpt != null) {
                         val finalStatus = if (settledOpt.won || settledOpt.isDraw) TradeStatus.WON else TradeStatus.LOST
                         repository.settleTrade(
@@ -207,7 +245,66 @@ class OrderReconciliationCoordinator(
                             retryCount = entry.retryCount + 1,
                             lastError = null
                         )
+                        onLocalBalanceSettled(entry.amount + settledOpt.pnl)
+                        onOrderSettled(entry, settledOpt.exitPrice, settledOpt.pnl, settledOpt.won || settledOpt.isDraw)
                         settledCount++
+                    } else if (
+                        entry.executionMode == ExecutionMode.SIMULATION &&
+                        nowMillis >= (if (entry.expiresAtMillis > 0L) entry.expiresAtMillis else entry.createdAtMillis + 60_000L) + brokerGraceMillis
+                    ) {
+                        val targetExpiryMillis = if (entry.expiresAtMillis > 0L) entry.expiresAtMillis else entry.createdAtMillis + 60_000L
+                        val candles = resolveCandlesForInstrument(entry.instrument, candlesByInstrument)
+                        val exitCandle = candles.firstOrNull { it.timestampMillis >= targetExpiryMillis }
+                            ?: candles.lastOrNull()
+                        if (exitCandle != null) {
+                            val exitPrice = exitCandle.close
+                            val dir = TradeDirection.safeValueOf(entry.direction)
+                            val isDraw = abs(exitPrice - entry.entryPrice) < 1e-9
+                            val won = when (dir) {
+                                TradeDirection.CALL -> exitPrice > entry.entryPrice
+                                TradeDirection.PUT -> exitPrice < entry.entryPrice
+                                TradeDirection.NO_TRADE -> false
+                            }
+                            val pnl = when {
+                                isDraw -> 0.0
+                                won -> kotlin.math.round((entry.amount * defaultPayoutRate) * 100.0) / 100.0
+                                else -> -entry.amount
+                            }
+                            val status = if (won || isDraw) TradeStatus.WON else TradeStatus.LOST
+                            repository.settleTrade(
+                                tradeId = entry.orderId,
+                                exitPrice = exitPrice,
+                                status = status,
+                                pnl = pnl
+                            )
+                            repository.updateOrderLedgerStatus(
+                                orderId = entry.orderId,
+                                lifecycleState = OrderLifecycleState.SETTLED,
+                                exitPrice = exitPrice,
+                                pnl = pnl,
+                                retryCount = entry.retryCount + 1,
+                                lastError = "ปิดผลจากราคาแท่งเทียนหลังเกินกำหนดรอโบรคเกอร์"
+                            )
+                            onLocalBalanceSettled(entry.amount + pnl)
+                            onOrderSettled(entry, exitPrice, pnl, won || isDraw)
+                            settledCount++
+                        } else if (brokerGraceMillis == 0L) {
+                            repository.settleTrade(
+                                tradeId = entry.orderId,
+                                exitPrice = entry.entryPrice,
+                                status = TradeStatus.CANCELLED,
+                                pnl = 0.0
+                            )
+                            repository.updateOrderLedgerStatus(
+                                orderId = entry.orderId,
+                                lifecycleState = OrderLifecycleState.FAILED,
+                                retryCount = entry.retryCount + 1,
+                                lastError = "ปลดล็อกออเดอร์ค้าง (ไม่มีข้อมูลแท่งเทียนปิดราคา)"
+                            )
+                            failedCount++
+                        } else {
+                            pendingCount++
+                        }
                     } else if (nowMillis > entry.expiresAtMillis + 90_000L && !iqDirectClient.isConnected) {
                         repository.updateOrderLedgerStatus(
                             orderId = entry.orderId,
@@ -229,7 +326,7 @@ class OrderReconciliationCoordinator(
                     ) {
                         unknownCount++
                     } else if (nowMillis >= entry.expiresAtMillis && entry.expiresAtMillis > 0L) {
-                        val candles = candlesByInstrument[entry.instrument].orEmpty()
+                        val candles = resolveCandlesForInstrument(entry.instrument, candlesByInstrument)
                         val exitCandle = candles.firstOrNull { it.timestampMillis >= entry.expiresAtMillis }
                             ?: candles.lastOrNull()
                         val exitPrice = exitCandle?.close ?: entry.entryPrice
@@ -261,8 +358,9 @@ class OrderReconciliationCoordinator(
                             lastError = null
                         )
                         onLocalBalanceSettled(entry.amount + pnl)
+                        onOrderSettled(entry, exitPrice, pnl, won || isDraw)
                         settledCount++
-                    } else if (entry.expiresAtMillis == 0L && nowMillis - entry.createdAtMillis > 180_000L) {
+                    } else if ((entry.expiresAtMillis == 0L && (brokerGraceMillis == 0L || nowMillis - entry.createdAtMillis > 180_000L))) {
                         repository.updateOrderLedgerStatus(
                             orderId = entry.orderId,
                             lifecycleState = OrderLifecycleState.FAILED,

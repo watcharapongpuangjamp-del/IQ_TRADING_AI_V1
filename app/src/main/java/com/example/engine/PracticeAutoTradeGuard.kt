@@ -59,19 +59,21 @@ object PracticeAutoTradeGuard {
         minOrderSpacingMillis: Long = DEFAULT_ORDER_SPACING_MS,
         observedPeakDrawdown: Double = 0.0,
         mlDriftStatus: DriftStatus = DriftStatus.HEALTHY,
-        backtestGateStatus: AutoBacktestGateStatus? = null
+        backtestGateStatus: AutoBacktestGateStatus? = null,
+        allowUnknownAndDriftInPractice: Boolean = false
     ): AutoTradeGuardDecision {
         val strategyName = selectedModule?.name ?: strategy.name
         val baseStake = strategy.tradeAmount.coerceIn(1.0, riskPolicy.maxTradeAmount.coerceAtLeast(1.0))
         val dailyLossUsed = max(0.0, -(todaySummary?.netPnl ?: 0.0))
         val drawdownUsed = max(todaySummary?.peakDrawdown ?: 0.0, observedPeakDrawdown)
 
-        // Defensive stake scaling when volatility spikes, consecutive losses occurred, or short-window backtest gate hasn't cleared
+        // Defensive stake scaling when volatility spikes, consecutive losses occurred, ML drift advisory, or short-window backtest gate hasn't cleared
         val consecutiveLosses = todaySummary?.consecutiveLosses ?: 0
         val defensiveScale = when {
             signal?.regime == MarketRegime.HIGH_VOLATILITY -> 0.5
             consecutiveLosses > 0 -> 0.5
             selectedModule?.healthStatus == StrategyHealthStatus.DEGRADED -> 0.5
+            allowUnknownAndDriftInPractice && mlDriftStatus == DriftStatus.DRIFT_DETECTED -> 0.5
             backtestGateStatus != null && !backtestGateStatus.passed -> 0.5
             else -> 1.0
         }
@@ -143,7 +145,7 @@ object PracticeAutoTradeGuard {
             return buildDecision(false, AutoTradeGuardStatus.WAIT_SIGNAL, "หยุด Auto-Trade ชั่วคราวระหว่างโหมด Replay")
         }
 
-        if (unresolvedOrdersCount > 0) {
+        if (!allowUnknownAndDriftInPractice && unresolvedOrdersCount > 0) {
             return buildDecision(
                 false,
                 AutoTradeGuardStatus.COOLDOWN,
@@ -171,7 +173,7 @@ object PracticeAutoTradeGuard {
             )
         }
 
-        if (mlDriftStatus == DriftStatus.DRIFT_DETECTED) {
+        if (!allowUnknownAndDriftInPractice && mlDriftStatus == DriftStatus.DRIFT_DETECTED) {
             return buildDecision(
                 false,
                 AutoTradeGuardStatus.RISK_BLOCKED,
