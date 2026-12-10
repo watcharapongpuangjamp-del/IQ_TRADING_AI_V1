@@ -778,29 +778,39 @@ class IQOptionBrokerConnector(BrokerConnector):
                 norm = normalize_iq_ticker(str(item.get("name", "")))
                 if not norm:
                     continue
-                enabled = bool(item.get("enabled", True))
-                suspended = bool(item.get("is_suspended", False))
+                # Missing broker flags are UNKNOWN, never implicit permission to trade.
+                if "enabled" not in item or "is_suspended" not in item:
+                    continue
+                enabled = item.get("enabled")
+                suspended = item.get("is_suspended")
+                if not isinstance(enabled, bool) or not isinstance(suspended, bool):
+                    continue
                 sched_ok = is_within_iq_schedule(item.get("schedule"), now_sec)
                 comm = (((item.get("option") or {}).get("profit") or {}).get("commission"))
                 try:
-                    profit_pct = max(25, min(99, int(round(100.0 - float(comm))))) if comm is not None else 85
+                    payout_known = comm is not None and 0.0 <= float(comm) <= 75.0
+                    profit_pct = max(25, min(99, int(round(100.0 - float(comm))))) if payout_known else 0
                 except (TypeError, ValueError):
-                    profit_pct = 85
+                    payout_known = False
+                    profit_pct = 0
                 out.append(
                     {
                         "active_id": aid,
                         "ticker": norm,
                         "option_type_id": opt_type,
                         "is_otc": norm.endswith("-OTC"),
+                        "enabled": enabled,
+                        "is_suspended": suspended,
+                        "schedule_open": sched_ok,
                         "tradable": enabled and (not suspended) and sched_ok,
                         "profit_percent": profit_pct,
+                        "payout_verified": payout_known,
                     }
                 )
         return out
 
     def _resolve_targets(self, instrument: str, expiry_seconds: int, fallback_profit: int = 85) -> List[Dict[str, Any]]:
         pref_type = 3 if expiry_seconds <= 300 else 1
-        alt_type = 1 if pref_type == 3 else 3
         base = normalize_iq_ticker(instrument)
         explicit_otc = base.endswith("-OTC")
         root = base[:-4] if explicit_otc else base
@@ -817,39 +827,24 @@ class IQOptionBrokerConnector(BrokerConnector):
 
         snap = self._init_snapshot
         if snap and snap.get("candidates"):
-            open_list = [c for c in snap["candidates"] if c.get("tradable")]
-            if explicit_otc:
-                for c in open_list:
-                    if c["ticker"] == otc and c["option_type_id"] == pref_type:
-                        _add(c)
-                for c in open_list:
-                    if c["ticker"] == otc and c["option_type_id"] == alt_type:
-                        _add(c)
-            else:
-                for t_type, tick in ((pref_type, root), (pref_type, otc), (alt_type, root), (alt_type, otc)):
+            age_sec = time.time() - float(snap.get("fetched_at", 0.0))
+            if 0.0 <= age_sec <= 15.0:
+                open_list = [
+                    c for c in snap["candidates"]
+                    if c.get("tradable") is True
+                    and c.get("option_type_id") == pref_type
+                ]
+                if explicit_otc:
                     for c in open_list:
-                        if c["ticker"] == tick and c["option_type_id"] == t_type:
+                        if c["ticker"] == otc:
                             _add(c)
+                else:
+                    for tick in (root, otc):
+                        for c in open_list:
+                            if c["ticker"] == tick:
+                                _add(c)
 
-        if not ordered:
-            fallback_ids = (
-                [OTC_ACTIVE_IDS.get(instrument, 76)]
-                if explicit_otc
-                else [self._active_id_cache.get(instrument, PRIMARY_ACTIVE_IDS.get(instrument, 1)), OTC_ACTIVE_IDS.get(instrument, 76)]
-            )
-            for opt_type in (pref_type, alt_type):
-                for aid in fallback_ids:
-                    is_otc = aid == OTC_ACTIVE_IDS.get(instrument) and aid != PRIMARY_ACTIVE_IDS.get(instrument)
-                    _add(
-                        {
-                            "active_id": aid,
-                            "ticker": otc if is_otc else root,
-                            "option_type_id": opt_type,
-                            "is_otc": is_otc,
-                            "tradable": True,
-                            "profit_percent": fallback_profit,
-                        }
-                    )
+        # Fail closed: no static/cached ID is evidence that an asset is currently open.
         return ordered
 
     async def get_candles(self, instrument: str, timeframe: str, limit: int = 80) -> List[Dict[str, float]]:
@@ -921,10 +916,20 @@ class IQOptionBrokerConnector(BrokerConnector):
                 f"Insufficient IQ Option Practice balance (${current_bal:,.2f}) for stake ${amount:,.2f}."
             )
 
-        await self._ensure_init_data(force=False)
-        spec = INSTRUMENT_SPECS.get(instrument, INSTRUMENT_SPECS["EUR/USD"])
-        default_profit = int(round(float(spec["payout"]) * 100))
-        targets = self._resolve_targets(instrument, expiry_seconds, default_profit)
+        # Refresh broker availability immediately before execution; never trade from stale cache.
+        await self._ensure_init_data(force=True)
+        targets = self._resolve_targets(instrument, expiry_seconds)
+        if not targets:
+            raise RuntimeError(
+                f"Asset unavailable or unverified at broker for {instrument} / {expiry_seconds}s. "
+                "Order blocked (fail-closed)."
+            )
+        selected = targets[0]
+        if not selected.get("payout_verified"):
+            raise RuntimeError(
+                f"Broker payout is unavailable/unverified for {instrument}. Order blocked."
+            )
+        default_profit = int(selected["profit_percent"])
 
         corr = correlation_id or f"corr_{uuid.uuid4().hex[:10]}"
         latest_price = 0.0
