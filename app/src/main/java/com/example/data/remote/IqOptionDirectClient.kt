@@ -54,7 +54,8 @@ data class TradableActiveCandidate(
     val enabled: Boolean,
     val isSuspended: Boolean,
     val scheduleOpen: Boolean,
-    val profitPercent: Int
+    val profitPercent: Int,
+    val payoutVerified: Boolean = false
 ) {
     val isTradableNow: Boolean
         get() = enabled && !isSuspended && scheduleOpen
@@ -243,6 +244,9 @@ object IqOptionProtocolCodec {
         optionTypeId: Int,
         nowEpochSec: Long
     ): TradableActiveCandidate? {
+        // Missing broker flags are UNKNOWN, not implicit permission to trade.
+        if (!item.has("enabled") || item.isNull("enabled")) return null
+        if (!item.has("is_suspended") || item.isNull("is_suspended")) return null
         val activeId = item.optInt("id", fallbackId ?: -1)
         if (activeId <= 0) return null
         val rawName = item.optString("name", "").trim()
@@ -254,10 +258,11 @@ object IqOptionProtocolCodec {
         val commission = item.optJSONObject("option")
             ?.optJSONObject("profit")
             ?.optDouble("commission", Double.NaN)
-        val profitPercent = if (commission != null && !commission.isNaN() && commission in 0.0..75.0) {
-            (100.0 - commission).roundToInt().coerceIn(25, 99)
+        val payoutVerified = commission != null && !commission.isNaN() && commission in 0.0..75.0
+        val profitPercent = if (payoutVerified) {
+            (100.0 - commission!!).roundToInt().coerceIn(25, 99)
         } else {
-            85
+            0
         }
         val isOtc = normalized.endsWith("-OTC")
         return TradableActiveCandidate(
@@ -269,7 +274,8 @@ object IqOptionProtocolCodec {
             enabled = enabled,
             isSuspended = isSuspended,
             scheduleOpen = scheduleOpen,
-            profitPercent = profitPercent
+            profitPercent = profitPercent,
+            payoutVerified = payoutVerified
         )
     }
 
@@ -295,7 +301,9 @@ object IqOptionProtocolCodec {
             if (seenKeys.add(key)) ordered.add(c)
         }
 
-        if (initSnapshot != null) {
+        if (initSnapshot != null &&
+            System.currentTimeMillis() - initSnapshot.fetchedAtMs in 0..60_000L
+        ) {
             val openMatches = initSnapshot.candidates.filter { it.isTradableNow }
             // Execution candidates must be confirmed OPEN by the broker snapshot.
             // Enabled-but-out-of-schedule assets are displayable, never executable.
