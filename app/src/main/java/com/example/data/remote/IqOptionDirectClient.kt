@@ -287,7 +287,6 @@ object IqOptionProtocolCodec {
         fallbackProfitPercent: Int = 85
     ): List<TradableActiveCandidate> {
         val preferredType = if (expirySeconds <= 300) 3 else 1
-        val alternateType = if (preferredType == 3) 1 else 3
         val baseTicker = normalizeTicker(instrument)
         val explicitOtc = baseTicker.endsWith("-OTC")
         val rootTicker = baseTicker.removeSuffix("-OTC")
@@ -312,12 +311,9 @@ object IqOptionProtocolCodec {
                 if (pool.isEmpty()) continue
                 if (explicitOtc) {
                     pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == preferredType }.forEach(::addCandidate)
-                    pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == alternateType }.forEach(::addCandidate)
                 } else {
                     pool.filter { it.normalizedTicker == rootTicker && it.optionTypeId == preferredType }.forEach(::addCandidate)
                     pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == preferredType }.forEach(::addCandidate)
-                    pool.filter { it.normalizedTicker == rootTicker && it.optionTypeId == alternateType }.forEach(::addCandidate)
-                    pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == alternateType }.forEach(::addCandidate)
                 }
                 if (ordered.isNotEmpty()) break
             }
@@ -1453,12 +1449,9 @@ class IqOptionDirectClient(
                 orderedIds.add(target.activeId to label)
             }
         }
-        for (aid in IqOptionProtocolCodec.candidateActiveIds(instrument, activeIdCache[instrument])) {
-            if (seen.add(aid)) {
-                val isOtcFallback = IqOptionProtocolCodec.OTC_ACTIVE_IDS[instrument] == aid &&
-                    IqOptionProtocolCodec.PRIMARY_ACTIVE_IDS[instrument] != aid
-                orderedIds.add(aid to if (isOtcFallback) "$instrument (OTC #$aid)" else instrument)
-            }
+        // Do not query candles using guessed/static IDs when broker availability is unknown.
+        if (orderedIds.isEmpty()) {
+            throw IllegalStateException("Asset availability is CLOSED or UNKNOWN for $instrument; no broker-confirmed active ID.")
         }
 
         for ((activeId, label) in orderedIds) {
