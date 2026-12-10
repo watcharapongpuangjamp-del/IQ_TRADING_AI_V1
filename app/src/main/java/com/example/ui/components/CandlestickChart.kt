@@ -160,11 +160,15 @@ fun CandlestickChartPanel(
                 )
             }
         } else {
-            val clampedVisible = visibleCount.roundToInt().coerceIn(18, min(90, candles.size))
-            val maxOffset = (candles.size - clampedVisible).coerceAtLeast(0)
-            val offsetInt = panOffsetCandles.roundToInt().coerceIn(0, maxOffset)
-            val endIndex = candles.size - offsetInt
-            val startIndex = (endIndex - clampedVisible).coerceAtLeast(0)
+            val window = calculateCandleWindow(
+                candleCount = candles.size,
+                requestedVisible = visibleCount.roundToInt(),
+                requestedOffset = panOffsetCandles.roundToInt()
+            )
+            val clampedVisible = window.visibleCount
+            val maxOffset = window.maxOffset
+            val startIndex = window.startIndex
+            val endIndex = window.endIndex
             val windowCandles = candles.subList(startIndex, endIndex)
             val lastClose = candles.last().close
 
@@ -177,7 +181,10 @@ fun CandlestickChartPanel(
                     .pointerInput(candles.size) {
                         detectTransformGestures { _, pan, zoom, _ ->
                             if (zoom != 1f) {
-                                visibleCount = (visibleCount / zoom).coerceIn(18f, 90f)
+                                val maxVisible = min(90, candles.size)
+                                val minVisible = min(18, maxVisible)
+                                visibleCount = (visibleCount / zoom)
+                                    .coerceIn(minVisible.toFloat(), maxVisible.toFloat())
                             }
                             if (abs(pan.x) > 0.5f) {
                                 panOffsetCandles = (panOffsetCandles + pan.x / 18f)
