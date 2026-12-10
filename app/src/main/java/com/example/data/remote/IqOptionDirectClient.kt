@@ -302,7 +302,7 @@ object IqOptionProtocolCodec {
         }
 
         if (initSnapshot != null &&
-            System.currentTimeMillis() - initSnapshot.fetchedAtMs in 0..60_000L
+            System.currentTimeMillis() - initSnapshot.fetchedAtMs in 0L..60_000L
         ) {
             val openMatches = initSnapshot.candidates.filter { it.isTradableNow }
             // Execution candidates must be confirmed OPEN by the broker snapshot.
