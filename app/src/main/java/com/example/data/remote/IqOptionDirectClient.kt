@@ -1664,7 +1664,8 @@ class IqOptionDirectClient(
         val spec = SUPPORTED_INSTRUMENTS.firstOrNull { it.symbol == instrument } ?: SUPPORTED_INSTRUMENTS.first()
         val defaultProfit = (spec.payoutRate * 100.0).roundToInt()
 
-        var snap = runCatching { ensureInitializationData(force = false) }.getOrNull()
+        // Refresh broker state immediately before placing an order; cached status can be stale.
+        var snap = runCatching { ensureInitializationData(force = true) }.getOrNull()
         val cachedId = activeIdCache[instrument]?.takeIf { aid ->
             snap == null || snap.candidates.any { it.activeId == aid && it.isTradableNow }
         }
@@ -1676,6 +1677,13 @@ class IqOptionDirectClient(
             cachedActiveId = cachedId,
             fallbackProfitPercent = defaultProfit
         )
+
+        targets = targets.filter { it.payoutVerified && it.profitPercent in 1..99 }
+        if (targets.isEmpty()) {
+            throw IllegalStateException(
+                "No broker-confirmed OPEN asset with verified payout for " + instrument + " / " + expirySeconds + "s. Order blocked."
+            )
+        }
 
         var lastRejectedAck: IqOptionOrderAck? = null
         var refreshedOnce = false
