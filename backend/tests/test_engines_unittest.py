@@ -85,6 +85,20 @@ class TestPurePythonEngines(unittest.TestCase):
         valid, reason = MarketIntelligenceEngine.validate_candles(candles)
         self.assertTrue(valid, reason)
 
+    def test_simulation_connector_expands_history_after_small_initial_request(self) -> None:
+        # get_market_data may prime the connector with only two candles.
+        initial = asyncio.run(self.connector.get_candles("EUR/USD", "1m", limit=2))
+        self.assertEqual(len(initial), 2)
+
+        history = asyncio.run(self.connector.get_candles("EUR/USD", "1m", limit=120))
+        self.assertEqual(len(history), 120)
+        self.assertEqual(
+            [c["timestamp"] for c in history],
+            sorted(c["timestamp"] for c in history),
+        )
+        valid, reason = MarketIntelligenceEngine.validate_candles(history)
+        self.assertTrue(valid, reason)
+
     def test_market_intelligence_inspects_corruption_duplicates_and_gaps(self) -> None:
         candles = asyncio.run(self.connector.get_candles("EUR/USD", "1m", limit=30))
         bad = [dict(c) for c in candles]
