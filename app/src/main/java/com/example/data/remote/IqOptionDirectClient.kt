@@ -54,7 +54,8 @@ data class TradableActiveCandidate(
     val enabled: Boolean,
     val isSuspended: Boolean,
     val scheduleOpen: Boolean,
-    val profitPercent: Int
+    val profitPercent: Int,
+    val payoutVerified: Boolean = false
 ) {
     val isTradableNow: Boolean
         get() = enabled && !isSuspended && scheduleOpen
@@ -243,6 +244,9 @@ object IqOptionProtocolCodec {
         optionTypeId: Int,
         nowEpochSec: Long
     ): TradableActiveCandidate? {
+        // Missing broker flags are UNKNOWN, not implicit permission to trade.
+        if (!item.has("enabled") || item.isNull("enabled")) return null
+        if (!item.has("is_suspended") || item.isNull("is_suspended")) return null
         val activeId = item.optInt("id", fallbackId ?: -1)
         if (activeId <= 0) return null
         val rawName = item.optString("name", "").trim()
@@ -254,10 +258,11 @@ object IqOptionProtocolCodec {
         val commission = item.optJSONObject("option")
             ?.optJSONObject("profit")
             ?.optDouble("commission", Double.NaN)
-        val profitPercent = if (commission != null && !commission.isNaN() && commission in 0.0..75.0) {
-            (100.0 - commission).roundToInt().coerceIn(25, 99)
+        val payoutVerified = commission != null && !commission.isNaN() && commission in 0.0..75.0
+        val profitPercent = if (payoutVerified) {
+            (100.0 - commission!!).roundToInt().coerceIn(25, 99)
         } else {
-            85
+            0
         }
         val isOtc = normalized.endsWith("-OTC")
         return TradableActiveCandidate(
@@ -269,7 +274,8 @@ object IqOptionProtocolCodec {
             enabled = enabled,
             isSuspended = isSuspended,
             scheduleOpen = scheduleOpen,
-            profitPercent = profitPercent
+            profitPercent = profitPercent,
+            payoutVerified = payoutVerified
         )
     }
 
@@ -281,7 +287,6 @@ object IqOptionProtocolCodec {
         fallbackProfitPercent: Int = 85
     ): List<TradableActiveCandidate> {
         val preferredType = if (expirySeconds <= 300) 3 else 1
-        val alternateType = if (preferredType == 3) 1 else 3
         val baseTicker = normalizeTicker(instrument)
         val explicitOtc = baseTicker.endsWith("-OTC")
         val rootTicker = baseTicker.removeSuffix("-OTC")
@@ -295,46 +300,27 @@ object IqOptionProtocolCodec {
             if (seenKeys.add(key)) ordered.add(c)
         }
 
-        if (initSnapshot != null) {
+        if (initSnapshot != null &&
+            System.currentTimeMillis() - initSnapshot.fetchedAtMs in 0L..60_000L
+        ) {
             val openMatches = initSnapshot.candidates.filter { it.isTradableNow }
-            val fallbackEnabledMatches = initSnapshot.candidates.filter { it.enabled && !it.isSuspended }
-            for (pool in listOf(openMatches, fallbackEnabledMatches)) {
+            // Execution candidates must be confirmed OPEN by the broker snapshot.
+            // Enabled-but-out-of-schedule assets are displayable, never executable.
+            val pools = listOf(openMatches)
+            for (pool in pools) {
                 if (pool.isEmpty()) continue
                 if (explicitOtc) {
                     pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == preferredType }.forEach(::addCandidate)
-                    pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == alternateType }.forEach(::addCandidate)
                 } else {
                     pool.filter { it.normalizedTicker == rootTicker && it.optionTypeId == preferredType }.forEach(::addCandidate)
                     pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == preferredType }.forEach(::addCandidate)
-                    pool.filter { it.normalizedTicker == rootTicker && it.optionTypeId == alternateType }.forEach(::addCandidate)
-                    pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == alternateType }.forEach(::addCandidate)
                 }
                 if (ordered.isNotEmpty()) break
             }
         }
 
-        if (ordered.isEmpty()) {
-            val fallbackIds = candidateActiveIds(instrument, cachedActiveId)
-            val types = listOf(preferredType, alternateType)
-            for (optType in types) {
-                for (aid in fallbackIds) {
-                    val isOtc = OTC_ACTIVE_IDS[instrument] == aid && PRIMARY_ACTIVE_IDS[instrument] != aid
-                    addCandidate(
-                        TradableActiveCandidate(
-                            activeId = aid,
-                            rawName = if (isOtc) otcTicker else rootTicker,
-                            normalizedTicker = if (isOtc) otcTicker else rootTicker,
-                            optionTypeId = optType,
-                            isOtc = isOtc,
-                            enabled = true,
-                            isSuspended = false,
-                            scheduleOpen = true,
-                            profitPercent = fallbackProfitPercent
-                        )
-                    )
-                }
-            }
-        }
+        // Fail closed: never synthesize an OPEN candidate from a cached/static active ID.
+        // A missing or empty broker snapshot means availability is UNKNOWN, not tradable.
         return ordered
     }
 
@@ -1383,6 +1369,7 @@ class IqOptionDirectClient(
         if (!force && current != null && (nowMs - current.fetchedAtMs) < 45_000L) {
             return current
         }
+        if (force) initSnapshot = null
         for (ver in listOf("3.0", "1.0")) {
             val resp = runCatching {
                 sendMessage("get-initialization-data", JSONObject(), version = ver, timeoutMs = 12_000L)
@@ -1393,7 +1380,7 @@ class IqOptionDirectClient(
                 return parsed
             }
         }
-        return current
+        return if (force) null else current
     }
 
     private suspend fun fetchPracticeBalanceInternal(): PracticeBalanceInfo? {
@@ -1463,12 +1450,9 @@ class IqOptionDirectClient(
                 orderedIds.add(target.activeId to label)
             }
         }
-        for (aid in IqOptionProtocolCodec.candidateActiveIds(instrument, activeIdCache[instrument])) {
-            if (seen.add(aid)) {
-                val isOtcFallback = IqOptionProtocolCodec.OTC_ACTIVE_IDS[instrument] == aid &&
-                    IqOptionProtocolCodec.PRIMARY_ACTIVE_IDS[instrument] != aid
-                orderedIds.add(aid to if (isOtcFallback) "$instrument (OTC #$aid)" else instrument)
-            }
+        // Do not query candles using guessed/static IDs when broker availability is unknown.
+        if (orderedIds.isEmpty()) {
+            throw IllegalStateException("Asset availability is CLOSED or UNKNOWN for $instrument; no broker-confirmed active ID.")
         }
 
         for ((activeId, label) in orderedIds) {
@@ -1681,7 +1665,8 @@ class IqOptionDirectClient(
         val spec = SUPPORTED_INSTRUMENTS.firstOrNull { it.symbol == instrument } ?: SUPPORTED_INSTRUMENTS.first()
         val defaultProfit = (spec.payoutRate * 100.0).roundToInt()
 
-        var snap = runCatching { ensureInitializationData(force = false) }.getOrNull()
+        // Refresh broker state immediately before placing an order; cached status can be stale.
+        var snap = runCatching { ensureInitializationData(force = true) }.getOrNull()
         val cachedId = activeIdCache[instrument]?.takeIf { aid ->
             snap == null || snap.candidates.any { it.activeId == aid && it.isTradableNow }
         }
@@ -1693,6 +1678,13 @@ class IqOptionDirectClient(
             cachedActiveId = cachedId,
             fallbackProfitPercent = defaultProfit
         )
+
+        targets = targets.filter { it.payoutVerified && it.profitPercent in 1..99 }
+        if (targets.isEmpty()) {
+            throw IllegalStateException(
+                "No broker-confirmed OPEN asset with verified payout for " + instrument + " / " + expirySeconds + "s. Order blocked."
+            )
+        }
 
         var lastRejectedAck: IqOptionOrderAck? = null
         var refreshedOnce = false
