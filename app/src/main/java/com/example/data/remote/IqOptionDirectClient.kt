@@ -1369,6 +1369,7 @@ class IqOptionDirectClient(
         if (!force && current != null && (nowMs - current.fetchedAtMs) < 45_000L) {
             return current
         }
+        if (force) initSnapshot = null
         for (ver in listOf("3.0", "1.0")) {
             val resp = runCatching {
                 sendMessage("get-initialization-data", JSONObject(), version = ver, timeoutMs = 12_000L)
@@ -1379,7 +1380,7 @@ class IqOptionDirectClient(
                 return parsed
             }
         }
-        return current
+        return if (force) null else current
     }
 
     private suspend fun fetchPracticeBalanceInternal(): PracticeBalanceInfo? {
