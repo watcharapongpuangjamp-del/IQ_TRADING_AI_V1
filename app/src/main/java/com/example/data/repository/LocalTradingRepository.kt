@@ -38,12 +38,17 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.roundToLong
 
 class LocalTradingRepository(
     private val tradingDao: TradingDao
 ) {
     fun todayDateKey(): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+    private fun dateKeyForMillis(millis: Long): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(millis))
 
     suspend fun ensureUserBootstrap(
         userId: String,
@@ -220,11 +225,19 @@ class LocalTradingRepository(
         status: TradeStatus,
         pnl: Double
     ): Result<Unit> = runLocalWrite {
+        val existingTrade = tradingDao.getTradeById(tradeId)
+        val stake = existingTrade?.amount?.takeIf { it in 1.0..100_000.0 } ?: 0.0
+        val safePnl = sanitizeSettledPnl(
+            rawPnl = pnl,
+            stake = stake,
+            status = status,
+            payoutRate = existingTrade?.payoutRate ?: 0.85
+        )
         tradingDao.updateTradeSettlement(
             tradeId = tradeId,
             exitPrice = exitPrice.coerceAtLeast(0.0),
             status = status.name,
-            pnl = pnl.coerceIn(-100_000.0, 200_000.0)
+            pnl = safePnl
         )
     }
 
@@ -378,16 +391,190 @@ class LocalTradingRepository(
         retryCount: Int = 0,
         lastError: String? = null
     ): Result<Unit> = runLocalWrite {
+        val existingOrder = tradingDao.getOrderById(orderId)
+        val stake = existingOrder?.amount?.takeIf { it in 1.0..100_000.0 } ?: 0.0
+        val safePnl = boundPnlToStake(pnl, stake)
         tradingDao.updateOrderLedgerStatus(
             orderId = orderId,
             lifecycleState = lifecycleState.name,
             brokerOrderId = brokerOrderId,
-            exitPrice = exitPrice,
-            pnl = pnl,
+            exitPrice = exitPrice.coerceAtLeast(0.0),
+            pnl = safePnl,
             retryCount = retryCount,
             lastError = lastError?.take(400),
             updatedAtMillis = System.currentTimeMillis()
         )
+    }
+
+    /**
+     * Repairs any historical Room trade logs, order ledger rows, or daily P&L summaries corrupted by
+     * unscaled broker micro-unit values (e.g. 1e-6 integers producing -$25,000,000 or -$100,000).
+     */
+    suspend fun sanitizeCorruptedPnlRecords(userId: String): Result<Int> = runLocalWrite {
+        sanitizeCorruptedPnlRecordsInternal(userId)
+    }
+
+    private suspend fun sanitizeCorruptedPnlRecordsInternal(userId: String): Int {
+        val now = System.currentTimeMillis()
+        var repairedCount = 0
+        val touchedDateKeys = mutableSetOf<String>()
+
+        val allTrades = tradingDao.getAllTradesOnce(userId)
+        for (trade in allTrades) {
+            val stake = trade.amount.coerceIn(1.0, 100_000.0)
+            val statusEnum = TradeStatus.safeValueOf(trade.status)
+            val isNonSettledZeroStatus = statusEnum == TradeStatus.CANCELLED ||
+                statusEnum == TradeStatus.OPEN ||
+                statusEnum == TradeStatus.PENDING ||
+                statusEnum == TradeStatus.REJECTED ||
+                statusEnum == TradeStatus.FAILED
+            val isCorrupted = trade.pnl.isNaN() ||
+                trade.pnl.isInfinite() ||
+                (trade.pnl < -stake - 0.05) ||
+                (trade.pnl > stake * 5.0) ||
+                (isNonSettledZeroStatus && abs(trade.pnl) > 0.05)
+            if (isCorrupted) {
+                val fixedPnl = sanitizeSettledPnl(
+                    rawPnl = trade.pnl,
+                    stake = stake,
+                    status = statusEnum,
+                    payoutRate = trade.payoutRate
+                )
+                tradingDao.upsertTrade(trade.copy(pnl = fixedPnl))
+                touchedDateKeys.add(dateKeyForMillis(trade.createdAtMillis))
+                repairedCount++
+            }
+        }
+
+        val tradesById = tradingDao.getAllTradesOnce(userId).associateBy { it.tradeId }
+        val ledgerRows = tradingDao.getOrderLedgerOnce(userId)
+        for (order in ledgerRows) {
+            val stake = order.amount.coerceIn(1.0, 100_000.0)
+            val linkedTrade = tradesById[order.orderId]
+            val mismatchWithTrade = linkedTrade != null &&
+                order.lifecycleState == OrderLifecycleState.SETTLED.name &&
+                abs(order.pnl - linkedTrade.pnl) > 0.05
+            val isCorrupted = order.pnl.isNaN() ||
+                order.pnl.isInfinite() ||
+                order.pnl < -stake - 0.05 ||
+                order.pnl > stake * 5.0 ||
+                mismatchWithTrade
+            if (isCorrupted) {
+                val fixedPnl = linkedTrade?.pnl ?: boundPnlToStake(order.pnl, stake)
+                tradingDao.updateOrderLedgerStatus(
+                    orderId = order.orderId,
+                    lifecycleState = order.lifecycleState,
+                    brokerOrderId = order.brokerOrderId,
+                    exitPrice = order.exitPrice,
+                    pnl = fixedPnl,
+                    retryCount = order.retryCount,
+                    lastError = order.lastError,
+                    updatedAtMillis = order.updatedAtMillis
+                )
+                touchedDateKeys.add(dateKeyForMillis(order.createdAtMillis))
+                repairedCount++
+            }
+        }
+
+        val existingSummaries = tradingDao.getDailySummariesOnce(userId)
+        val corruptedSummaryKeys = existingSummaries
+            .filter { abs(it.netPnl) > 50_000.0 || it.peakDrawdown > 50_000.0 }
+            .map { it.dateKey }
+        val keysToRecompute = (touchedDateKeys + corruptedSummaryKeys).toSet()
+        if (keysToRecompute.isNotEmpty()) {
+            val refreshedTradesByDate = tradingDao.getAllTradesOnce(userId)
+                .groupBy { dateKeyForMillis(it.createdAtMillis) }
+            val existingByDate = existingSummaries.associateBy { it.dateKey }
+            for (dateKey in keysToRecompute) {
+                val daySettled = refreshedTradesByDate[dateKey].orEmpty()
+                    .filter { it.status == TradeStatus.WON.name || it.status == TradeStatus.LOST.name }
+                    .sortedBy { it.createdAtMillis }
+                val existing = existingByDate[dateKey]
+                var net = 0.0
+                var runningPeak = 0.0
+                var maxDd = 0.0
+                var wins = 0
+                var losses = 0
+                var streakLoss = 0
+                for (t in daySettled) {
+                    net = ((net + t.pnl) * 100.0).roundToLong() / 100.0
+                    if (t.status == TradeStatus.WON.name) {
+                        wins++
+                        streakLoss = 0
+                    } else {
+                        losses++
+                        streakLoss++
+                    }
+                    if (net > runningPeak) runningPeak = net
+                    val ddFromZero = if (net < 0.0) -net else 0.0
+                    val ddFromPeak = (runningPeak - net).coerceAtLeast(0.0)
+                    maxDd = maxOf(maxDd, ddFromZero, ddFromPeak)
+                }
+                val roundedDd = (maxDd * 100.0).roundToLong() / 100.0
+                tradingDao.upsertDailySummary(
+                    LocalDailySummaryEntity(
+                        summaryId = "${userId}_$dateKey",
+                        userId = userId,
+                        dateKey = dateKey,
+                        totalTrades = daySettled.size,
+                        wins = wins,
+                        losses = losses,
+                        netPnl = net,
+                        consecutiveLosses = streakLoss,
+                        peakDrawdown = roundedDd,
+                        createdAtMillis = existing?.createdAtMillis ?: now,
+                        updatedAtMillis = now
+                    )
+                )
+                repairedCount++
+            }
+        }
+        return repairedCount
+    }
+
+    private fun boundPnlToStake(rawPnl: Double, stake: Double): Double {
+        if (rawPnl.isNaN() || rawPnl.isInfinite()) return 0.0
+        if (stake <= 0.0) return ((rawPnl.coerceIn(-100_000.0, 200_000.0)) * 100.0).roundToLong() / 100.0
+        val absPnl = abs(rawPnl)
+        val sign = if (rawPnl < 0.0) -1.0 else 1.0
+        val rescaled = when {
+            absPnl >= 50_000.0 && absPnl >= stake * 500.0 -> sign * (absPnl / 1_000_000.0)
+            else -> rawPnl
+        }
+        val clamped = rescaled.coerceIn(-stake, stake * 5.0)
+        return (clamped * 100.0).roundToLong() / 100.0
+    }
+
+    private fun sanitizeSettledPnl(
+        rawPnl: Double,
+        stake: Double,
+        status: TradeStatus,
+        payoutRate: Double
+    ): Double {
+        val safeStake = stake.takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 } ?: 0.0
+        return when (status) {
+            TradeStatus.LOST -> if (safeStake > 0.0) -((safeStake * 100.0).roundToLong() / 100.0) else boundPnlToStake(rawPnl, 0.0)
+            TradeStatus.WON -> {
+                val bounded = boundPnlToStake(rawPnl, safeStake)
+                if (safeStake > 0.0 && (rawPnl.isNaN() || rawPnl.isInfinite() || rawPnl < -0.01 || rawPnl > safeStake * 5.0)) {
+                    if (abs(rawPnl) >= 50_000.0) {
+                        val micro = (abs(rawPnl) / 1_000_000.0).coerceIn(0.0, safeStake * 5.0)
+                        if (micro > 0.01) ((micro * 100.0).roundToLong() / 100.0)
+                        else ((safeStake * payoutRate.coerceIn(0.1, 2.0)) * 100.0).roundToLong() / 100.0
+                    } else {
+                        ((safeStake * payoutRate.coerceIn(0.1, 2.0)) * 100.0).roundToLong() / 100.0
+                    }
+                } else {
+                    bounded
+                }
+            }
+            TradeStatus.CANCELLED,
+            TradeStatus.OPEN,
+            TradeStatus.PENDING,
+            TradeStatus.REJECTED,
+            TradeStatus.FAILED,
+            TradeStatus.UNKNOWN -> 0.0
+        }
     }
 
     // --- On-Device ML Calibration State ---
@@ -542,6 +729,8 @@ class LocalTradingRepository(
                 importedRows++
             }
         }
+
+        sanitizeCorruptedPnlRecordsInternal(targetUserId)
 
         importedRows
     }

@@ -1,7 +1,9 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -19,10 +21,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -272,27 +273,48 @@ fun PerformanceAnalyticsPanel(
                 )
             }
 
-            // Breakdown Dimensional Tabs
-            ScrollableTabRow(
-                selectedTabIndex = breakdownTab,
-                containerColor = tradingColors.surfaceCanvas,
-                contentColor = tradingColors.cyan,
-                edgePadding = 4.dp
+            // Breakdown Dimensional Tabs (4 equal-width segments so Strategy / Regime / Asset / Timeframe never clip)
+            Surface(
+                color = tradingColors.surfaceCanvas,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, tradingColors.cardBorder),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                listOf("Strategy", "Regime", "Asset", "Timeframe").forEachIndexed { idx, title ->
-                    Tab(
-                        selected = breakdownTab == idx,
-                        onClick = { breakdownTab = idx },
-                        text = {
-                            Text(
-                                text = title,
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        },
-                        modifier = Modifier.testTag("analytics_breakdown_tab_${title.lowercase()}")
-                    )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf("Strategy", "Regime", "Asset", "Timeframe").forEachIndexed { idx, title ->
+                        val selected = breakdownTab == idx
+                        Surface(
+                            color = if (selected) tradingColors.cyanContainer else tradingColors.surfaceCanvas,
+                            shape = RoundedCornerShape(8.dp),
+                            border = if (selected) BorderStroke(1.dp, tradingColors.cyan.copy(alpha = 0.6f)) else null,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { breakdownTab = idx }
+                                .testTag("analytics_breakdown_tab_${title.lowercase()}")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) tradingColors.cyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -409,14 +431,16 @@ private fun AnalyticsKpiCell(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = value,
                 style = MaterialTheme.typography.labelMedium,
                 color = color,
                 fontWeight = FontWeight.Bold,
-                maxLines = 1
+                maxLines = 2,
+                softWrap = true
             )
         }
     }

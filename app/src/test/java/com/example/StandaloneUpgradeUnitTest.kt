@@ -6,6 +6,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.LocalDailySummaryEntity
+import com.example.data.local.LocalOrderLedgerEntity
+import com.example.data.local.LocalTradeCacheEntity
 import com.example.data.local.TradingDatabase
 import com.example.data.repository.LocalTradingRepository
 import com.example.data.remote.IqOptionAuthOutcome
@@ -1306,6 +1309,182 @@ class StandaloneUpgradeUnitTest {
             runCatching { wsServerSocket.close() }
             runCatching { wsThread.join(1000L) }
             httpServer.stop(0)
+        }
+    }
+
+    @Test
+    fun `iq option codec normalizes micro unit amounts and bounds settlement pnl to stake`() {
+        val codec = IqOptionProtocolCodec
+
+        // Loss with 1e-6 micro-unit amount (25_000_000 for $25.00) must produce -25.0, not -25_000_000.0
+        val microLossOption = JSONObject(
+            """{"isSuccessful":true,"result":{"id":14528478695,"status":"closed","win":"loose","amount":25000000,"win_amount":0,"value":1.0850,"close_value":1.0845}}"""
+        )
+        val parsedLoss = codec.parseOptionSettlement(
+            msg = microLossOption,
+            fallbackStake = 25.0,
+            fallbackEntryPrice = 1.0850
+        )
+        assertNotNull(parsedLoss)
+        assertFalse(parsedLoss!!.won)
+        assertEquals(-25.0, parsedLoss.pnl, 1e-6)
+
+        // Win with 1e-6 micro-unit amount & win_amount (46_250_000 for $46.25) must produce +21.25
+        val microWinOption = JSONObject(
+            """{"isSuccessful":true,"result":{"id":14528478696,"status":"closed","win":"win","amount":25000000,"win_amount":46250000,"value":1.0850,"close_value":1.0858}}"""
+        )
+        val parsedWin = codec.parseOptionSettlement(
+            msg = microWinOption,
+            fallbackStake = 25.0,
+            fallbackEntryPrice = 1.0850
+        )
+        assertNotNull(parsedWin)
+        assertTrue(parsedWin!!.won)
+        assertEquals(21.25, parsedWin.pnl, 1e-6)
+
+        // Position settlement with micro-unit invest & pnl_realized must also normalize cleanly
+        val microPosition = JSONObject(
+            """
+            {
+              "id": "pos_micro_1",
+              "external_id": 14528478697,
+              "status": "closed",
+              "invest": 25000000,
+              "close_profit": 0,
+              "pnl_realized": -25000000,
+              "open_quote": 1.0850,
+              "close_quote": 1.0840,
+              "raw_event": {"win": "loose", "amount": 25000000, "is_closed": true}
+            }
+            """.trimIndent()
+        )
+        val posLoss = codec.parsePositionSettlement("14528478697", microPosition, 25.0, 1.0850)
+        assertNotNull(posLoss)
+        assertFalse(posLoss!!.won)
+        assertEquals(-25.0, posLoss.pnl, 1e-6)
+    }
+
+    @Test
+    fun `repository auto repairs corrupted sqlite pnl ledger and daily summary records on startup`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, TradingDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = db.tradingDao()
+            val repo = LocalTradingRepository(dao)
+            val uid = "local_trader"
+            val now = System.currentTimeMillis()
+            val dateKey = repo.todayDateKey()
+
+            // Seed 2 valid wins (+20.75 each) + 1 corrupted loss (-100,000 from micro-unit overflow on $25 stake)
+            dao.upsertTrade(
+                LocalTradeCacheEntity(
+                    tradeId = "t_win_1", userId = uid, instrument = "EUR/USD-OTC", timeframe = "1m",
+                    direction = "CALL", mode = "SIMULATION", amount = 25.0, payoutRate = 0.83,
+                    entryPrice = 1.084, exitPrice = 1.085, status = "WON", pnl = 20.75,
+                    strategyName = "EMA Trend Following", marketRegime = "WEAK_TREND",
+                    confidenceScore = 76, calibratedProbability = 0.64, explanation = "Win 1",
+                    createdAtMillis = now - 180_000L, syncedToCloud = true
+                )
+            )
+            dao.upsertTrade(
+                LocalTradeCacheEntity(
+                    tradeId = "t_win_2", userId = uid, instrument = "EUR/USD-OTC", timeframe = "1m",
+                    direction = "PUT", mode = "SIMULATION", amount = 25.0, payoutRate = 0.83,
+                    entryPrice = 1.086, exitPrice = 1.085, status = "WON", pnl = 20.75,
+                    strategyName = "RSI Reversal", marketRegime = "SIDEWAYS",
+                    confidenceScore = 74, calibratedProbability = 0.62, explanation = "Win 2",
+                    createdAtMillis = now - 120_000L, syncedToCloud = true
+                )
+            )
+            dao.upsertTrade(
+                LocalTradeCacheEntity(
+                    tradeId = "corrupt_loss_1", userId = uid, instrument = "EUR/USD-OTC", timeframe = "1m",
+                    direction = "PUT", mode = "SIMULATION", amount = 25.0, payoutRate = 0.83,
+                    entryPrice = 1.085, exitPrice = 1.086, status = "LOST", pnl = -100_000.0,
+                    strategyName = "RSI Reversal", marketRegime = "SIDEWAYS",
+                    confidenceScore = 72, calibratedProbability = 0.61, explanation = "Corrupted micro loss",
+                    createdAtMillis = now - 60_000L, syncedToCloud = true
+                )
+            )
+            dao.upsertOrderLedger(
+                LocalOrderLedgerEntity(
+                    orderId = "corrupt_loss_1", userId = uid, idempotencyKey = "idem_corrupt_1",
+                    correlationId = "6057b824-b", brokerOrderId = "14528478695",
+                    instrument = "EUR/USD-OTC", timeframe = "1m", direction = "PUT", amount = 25.0,
+                    executionMode = "SIMULATION", executionSource = "MANUAL",
+                    lifecycleState = "SETTLED", entryPrice = 1.085, exitPrice = 1.086,
+                    pnl = -25_000_000.0, expiresAtMillis = now - 10_000L,
+                    createdAtMillis = now - 60_000L, updatedAtMillis = now - 10_000L
+                )
+            )
+            dao.upsertDailySummary(
+                LocalDailySummaryEntity(
+                    summaryId = "${uid}_$dateKey", userId = uid, dateKey = dateKey,
+                    totalTrades = 3, wins = 2, losses = 1,
+                    netPnl = -10_000_000.0, consecutiveLosses = 1, peakDrawdown = 10_000_000.0,
+                    createdAtMillis = now - 180_000L, updatedAtMillis = now - 10_000L
+                )
+            )
+
+            val repairedCount = repo.sanitizeCorruptedPnlRecords(uid).getOrThrow()
+            assertTrue(repairedCount >= 3)
+
+            val repairedTrade = dao.getTradeById("corrupt_loss_1")!!
+            assertEquals(-25.0, repairedTrade.pnl, 1e-6)
+
+            val repairedLedger = dao.getOrderById("corrupt_loss_1")!!
+            assertEquals(-25.0, repairedLedger.pnl, 1e-6)
+
+            val repairedSummary = dao.getDailySummaryOnce("${uid}_$dateKey")!!
+            assertEquals(3, repairedSummary.totalTrades)
+            assertEquals(2, repairedSummary.wins)
+            assertEquals(1, repairedSummary.losses)
+            assertEquals(16.50, repairedSummary.netPnl, 1e-6)
+            assertEquals(25.0, repairedSummary.peakDrawdown, 1e-6)
+
+            // Guard must no longer lock with LIMIT REACHED after repair
+            val domainSummary = com.example.model.DailyPnLSummary(
+                id = repairedSummary.dateKey,
+                userId = uid,
+                dateKey = repairedSummary.dateKey,
+                totalTrades = repairedSummary.totalTrades,
+                wins = repairedSummary.wins,
+                losses = repairedSummary.losses,
+                netPnl = repairedSummary.netPnl,
+                consecutiveLosses = repairedSummary.consecutiveLosses,
+                peakDrawdown = repairedSummary.peakDrawdown
+            )
+            val guardDecision = PracticeAutoTradeGuard.evaluate(
+                isAuthenticated = true,
+                executionMode = ExecutionMode.SIMULATION,
+                riskPolicy = RiskPolicy(autoTradeEnabled = true, maxTradeAmount = 50.0),
+                todaySummary = domainSummary,
+                openExposure = 0.0,
+                activeOpenTradesCount = 0,
+                unresolvedOrdersCount = 0,
+                replayActive = false,
+                isOrderInFlight = false,
+                dataQuality = DataQualitySummary(valid = true, candleCount = 120),
+                strategy = StrategyConfig(tradeAmount = 25.0, minConfidence = 60),
+                selectedModule = null,
+                signal = SignalAnalysis(
+                    instrument = "EUR/USD-OTC", timeframe = "1m", direction = TradeDirection.CALL,
+                    calibratedProbability = 0.68, confidenceScore = 78,
+                    supportingEvidence = listOf("EMA cross"), contradictingEvidence = emptyList(),
+                    regime = MarketRegime.STRONG_TREND, riskAssessment = "OK", explanation = "Ready",
+                    expiresAtMillis = now + 60_000L
+                ),
+                mtfReport = null,
+                lastLossTimestampMillis = null,
+                lastAutoOrderAtMillis = 0L,
+                allowUnknownAndDriftInPractice = true
+            )
+            assertTrue(guardDecision.shouldExecute)
+            assertEquals(AutoTradeGuardStatus.ARMED, guardDecision.guardState.status)
+        } finally {
+            db.close()
         }
     }
 }

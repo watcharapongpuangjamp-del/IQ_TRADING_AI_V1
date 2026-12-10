@@ -8,6 +8,7 @@ import com.example.connectivity.NetworkConnectivityMonitor
 import com.example.data.remote.BackendConnectorClient
 import com.example.data.remote.IqOptionAuthOutcome
 import com.example.data.remote.IqOptionDirectClient
+import com.example.data.remote.IqOptionProtocolCodec
 import com.example.data.remote.IqOptionSettlement
 import com.example.data.remote.MarketIntelligenceResponseDto
 import com.example.data.remote.OrderSubmitRequestDto
@@ -119,6 +120,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
 sealed interface LocalUiState<out T> {
     data object Loading : LocalUiState<Nothing>
@@ -406,8 +408,18 @@ class TradingViewModel(
         }
         refreshDeviceAndNetworkStatus(showToast = false)
         viewModelScope.launch {
+            dailySummariesState.collect {
+                refreshAutoTradeGuardState()
+            }
+        }
+        viewModelScope.launch {
             localRepository.ensureUserBootstrap(currentUserId, userDisplayName, userEmail)
                 .onFailure { _snackbarMessage.value = "เตรียมฐานข้อมูล SQLite เริ่มต้นไม่สำเร็จ: ${it.localizedMessage}" }
+            val repairedCount = localRepository.sanitizeCorruptedPnlRecords(currentUserId).getOrDefault(0)
+            if (repairedCount > 0) {
+                Log.i(TAG, "Auto-repaired $repairedCount corrupted P&L / ledger / daily summary records")
+                refreshAutoTradeGuardState()
+            }
             localRepository.cancelStaleOpenTrades(
                 userId = currentUserId,
                 activeTradeIds = pendingIqTrades.keys.toSet(),
@@ -2493,19 +2505,20 @@ class TradingViewModel(
         fromCandleFallback: Boolean = false
     ) {
         if (pendingIqTrades.remove(meta.localTradeId) == null) return
+        val safePnl = IqOptionProtocolCodec.normalizeSignedBrokerPnl(settlement.pnl, meta.amount)
         val finalStatus = if (settlement.won) TradeStatus.WON else TradeStatus.LOST
-        localRepository.settleTrade(meta.localTradeId, settlement.exitPrice, finalStatus, settlement.pnl)
+        localRepository.settleTrade(meta.localTradeId, settlement.exitPrice, finalStatus, safePnl)
         orderReconciliationCoordinator.transitionOrderState(
             orderId = meta.localTradeId,
             state = OrderLifecycleState.SETTLED,
             exitPrice = settlement.exitPrice,
-            pnl = settlement.pnl,
+            pnl = safePnl,
             lastError = if (fromCandleFallback) "ปิดผลจากราคาแท่งเทียนหลังหมดเวลารอโบรคเกอร์" else null
         )
 
         val refreshedBal = iqOptionClient.refreshPracticeBalance().getOrNull()?.amount
-            ?: (currentBalance() + settlement.pnl).coerceAtLeast(0.0)
-        updateProfileAndDailySummary(pnl = settlement.pnl, won = settlement.won, overrideBalance = refreshedBal)
+            ?: (currentBalance() + safePnl).coerceAtLeast(0.0)
+        updateProfileAndDailySummary(pnl = safePnl, won = settlement.won, overrideBalance = refreshedBal)
 
         _livePracticeSession.update {
             it?.copy(
@@ -2525,7 +2538,7 @@ class TradingViewModel(
                 lastOrderLifecycleState = OrderLifecycleState.SETTLED,
                 executionStage = ExecutionStage.IDLE,
                 lastOrderFeedback = if (settlement.won) {
-                    "ปิดออเดอร์ IQ Option #${meta.brokerOrderId} ชนะ +$${format2(settlement.pnl)}$sourceNote"
+                    "ปิดออเดอร์ IQ Option #${meta.brokerOrderId} ชนะ +$${format2(safePnl)}$sourceNote"
                 } else {
                     "ปิดออเดอร์ IQ Option #${meta.brokerOrderId} ขาดทุน -$${format2(meta.amount)}$sourceNote"
                 }
@@ -2533,7 +2546,7 @@ class TradingViewModel(
         }
         refreshAutoTradeGuardState()
         _snackbarMessage.value = _terminalState.value.lastOrderFeedback
-        val badge = if (settlement.won) "WON (+$${format2(settlement.pnl)})" else "LOST (-$${format2(meta.amount)})"
+        val badge = if (settlement.won) "WON (+$${format2(safePnl)})" else "LOST (-$${format2(meta.amount)})"
         dispatchAlerts(
             isTradeResult = true,
             title = "IQ OPTION SETTLED • $badge",
@@ -3952,7 +3965,10 @@ class TradingViewModel(
         won: Boolean,
         overrideBalance: Double? = null
     ) {
-        val updatedBal = (overrideBalance ?: (currentBalance() + pnl)).coerceAtLeast(0.0)
+        val safePnl = pnl.takeIf { !it.isNaN() && !it.isInfinite() }
+            ?.coerceIn(-100_000.0, 200_000.0)
+            ?: 0.0
+        val updatedBal = (overrideBalance ?: (currentBalance() + safePnl)).coerceAtLeast(0.0)
         localRepository.updateUserBalanceAndMode(
             userId = currentUserId,
             newBalance = updatedBal,
@@ -3962,7 +3978,7 @@ class TradingViewModel(
 
         val dateKey = localRepository.todayDateKey()
         val existing = todaySummary()
-        val newNetPnl = (existing?.netPnl ?: 0.0) + pnl
+        val newNetPnl = ((((existing?.netPnl ?: 0.0) + safePnl) * 100.0).roundToLong() / 100.0)
         val currentDrawdown = if (newNetPnl < 0) -newNetPnl else 0.0
         val summary = DailyPnLSummary(
             id = dateKey,

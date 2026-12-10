@@ -238,6 +238,9 @@ interface TradingDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertTrade(trade: LocalTradeCacheEntity)
 
+    @Query("SELECT * FROM local_trade_logs WHERE tradeId = :tradeId LIMIT 1")
+    suspend fun getTradeById(tradeId: String): LocalTradeCacheEntity?
+
     @Query(
         "UPDATE local_trade_logs SET exitPrice = :exitPrice, status = :status, pnl = :pnl " +
             "WHERE tradeId = :tradeId"

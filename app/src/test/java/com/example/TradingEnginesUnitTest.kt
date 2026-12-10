@@ -1922,6 +1922,8 @@ private class InMemoryTradingDao : com.example.data.local.TradingDao {
         trades[trade.tradeId] = trade
     }
 
+    override suspend fun getTradeById(tradeId: String) = trades[tradeId]
+
     override suspend fun updateTradeSettlement(tradeId: String, exitPrice: Double, status: String, pnl: Double) {
         val current = trades[tradeId] ?: return
         trades[tradeId] = current.copy(exitPrice = exitPrice, status = status, pnl = pnl)

@@ -675,6 +675,67 @@ object IqOptionProtocolCodec {
         )
     }
 
+    fun normalizeBrokerAmount(rawValue: Double?, referenceStake: Double): Double {
+        if (rawValue == null || rawValue.isNaN() || rawValue.isInfinite()) return 0.0
+        val sign = if (rawValue < 0.0) -1.0 else 1.0
+        val absVal = kotlin.math.abs(rawValue)
+        if (absVal == 0.0) return 0.0
+        val ref = if (referenceStake > 0.0 && !referenceStake.isNaN() && !referenceStake.isInfinite()) referenceStake else 0.0
+
+        val candidates = buildList {
+            add(absVal)
+            if (absVal >= 1_000.0) add(absVal / 1_000_000.0)
+        }
+
+        if (ref > 0.0) {
+            val plausible = candidates.filter { it in (ref * 0.1)..(ref * 5.0) }
+            if (plausible.isNotEmpty()) {
+                val best = plausible.minByOrNull { cand ->
+                    if (cand > ref) cand / ref else ref / cand
+                }!!
+                return sign * ((best * 100.0).roundToLong() / 100.0)
+            }
+            if (absVal >= 50_000.0 && absVal >= ref * 500.0) {
+                val micro = absVal / 1_000_000.0
+                return sign * ((micro * 100.0).roundToLong() / 100.0)
+            }
+        } else if (absVal >= 100_000.0) {
+            val micro = absVal / 1_000_000.0
+            return sign * ((micro * 100.0).roundToLong() / 100.0)
+        }
+        return sign * ((absVal * 100.0).roundToLong() / 100.0)
+    }
+
+    fun normalizeInvestAmount(rawValue: Double?, fallbackStake: Double): Double {
+        val safeFallback = fallbackStake.takeIf { !it.isNaN() && !it.isInfinite() && it > 0.0 } ?: 0.0
+        if (rawValue == null || rawValue.isNaN() || rawValue.isInfinite() || rawValue <= 0.0) {
+            return safeFallback
+        }
+        val normalized = normalizeBrokerAmount(rawValue, safeFallback)
+        if (safeFallback > 0.0 && normalized !in (safeFallback * 0.2)..(safeFallback * 5.0)) {
+            return safeFallback
+        }
+        return if (normalized > 0.0) normalized else safeFallback
+    }
+
+    fun normalizeSignedBrokerPnl(rawPnl: Double, invested: Double): Double {
+        if (rawPnl.isNaN() || rawPnl.isInfinite()) return 0.0
+        val sign = if (rawPnl < 0.0) -1.0 else 1.0
+        val absPnl = kotlin.math.abs(rawPnl)
+        val scaled = when {
+            invested > 0.0 && absPnl > invested * 5.0 -> normalizeBrokerAmount(absPnl, invested)
+            absPnl >= 100_000.0 -> absPnl / 1_000_000.0
+            else -> absPnl
+        }
+        val signed = sign * scaled
+        val bounded = if (invested > 0.0) {
+            signed.coerceIn(-invested, invested * 5.0)
+        } else {
+            signed.coerceIn(-100_000.0, 200_000.0)
+        }
+        return (bounded * 100.0).roundToLong() / 100.0
+    }
+
     fun parseOptionSettlement(
         msg: JSONObject,
         fallbackStake: Double,
@@ -708,16 +769,16 @@ object IqOptionProtocolCodec {
             ?: fallbackOptionId?.takeIf { it.isNotBlank() }
             ?: return null
 
-        val invested = resultObj.optDouble("amount", Double.NaN)
+        val rawInvested = resultObj.optDouble("amount", Double.NaN)
             .takeIf { !it.isNaN() && it > 0.0 }
             ?: resultObj.optDouble("invest", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
             ?: resultObj.optDouble("price", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
-            ?: fallbackStake
-        val winAmount = resultObj.optDouble("win_amount", Double.NaN)
+        val invested = normalizeInvestAmount(rawInvested, fallbackStake)
+        val rawWinAmount = resultObj.optDouble("win_amount", Double.NaN)
             .takeIf { !it.isNaN() }
             ?: resultObj.optDouble("profit_amount", Double.NaN).takeIf { !it.isNaN() }
             ?: resultObj.optDouble("close_profit", Double.NaN).takeIf { !it.isNaN() }
-            ?: 0.0
+        val winAmount = rawWinAmount?.let { normalizeBrokerAmount(it, invested) } ?: 0.0
         val entryP = resultObj.optDouble("value", Double.NaN)
             .takeIf { !it.isNaN() && it > 0.0 }
             ?: resultObj.optDouble("price_open", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
@@ -739,13 +800,13 @@ object IqOptionProtocolCodec {
             won -> if (winAmount > 0.0) winAmount - invested else invested * 0.85
             else -> -invested
         }
-        val roundedPnl = (rawPnl * 100.0).roundToLong() / 100.0
+        val boundedPnl = normalizeSignedBrokerPnl(rawPnl, invested)
 
         return IqOptionSettlement(
             optionId = optId,
             won = won || isDraw,
             isDraw = isDraw,
-            pnl = roundedPnl,
+            pnl = boundedPnl,
             entryPrice = entryP,
             exitPrice = exitP
         )
@@ -795,10 +856,10 @@ object IqOptionProtocolCodec {
             pos.optString("close_reason", "").isNotBlank()
         if (!isClosed) return null
 
-        val invest = pos.optDouble("invest", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
+        val rawInvest = pos.optDouble("invest", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
             ?: rawEvent?.optDouble("amount", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
             ?: pos.optDouble("amount", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
-            ?: fallbackStake
+        val invest = normalizeInvestAmount(rawInvest, fallbackStake)
 
         val openQ = pos.optDouble("open_quote", Double.NaN).takeIf { !it.isNaN() && it > 0.0 }
             ?: rawEvent?.optDouble("value", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
@@ -808,14 +869,17 @@ object IqOptionProtocolCodec {
             ?: rawEvent?.optDouble("exp_value", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
             ?: openQ
 
-        val closeProfit = pos.optDouble("close_profit", Double.NaN).takeIf { !it.isNaN() }
+        val rawCloseProfit = pos.optDouble("close_profit", Double.NaN).takeIf { !it.isNaN() }
             ?: pos.optDouble("close_profit_enrolled", Double.NaN).takeIf { !it.isNaN() }
             ?: rawEvent?.optDouble("win_amount", Double.NaN)?.takeIf { !it.isNaN() }
             ?: rawEvent?.optDouble("profit_amount", Double.NaN)?.takeIf { !it.isNaN() }
-        val explicitPnl = pos.optDouble("pnl_realized", Double.NaN).takeIf { !it.isNaN() }
+        val closeProfit = rawCloseProfit?.let { normalizeBrokerAmount(it, invest) }
+
+        val rawExplicitPnl = pos.optDouble("pnl_realized", Double.NaN).takeIf { !it.isNaN() }
             ?: pos.optDouble("pnl_net", Double.NaN).takeIf { !it.isNaN() }
             ?: pos.optDouble("pnl", Double.NaN).takeIf { !it.isNaN() }
             ?: rawEvent?.optDouble("pnl", Double.NaN)?.takeIf { !it.isNaN() }
+        val explicitPnl = rawExplicitPnl?.let { normalizeSignedBrokerPnl(it, invest) }
 
         val rawPnl = when {
             rawWin == "win" -> when {
@@ -830,7 +894,7 @@ object IqOptionProtocolCodec {
             else -> return null
         }
 
-        val roundedPnl = (rawPnl * 100.0).roundToLong() / 100.0
+        val roundedPnl = normalizeSignedBrokerPnl(rawPnl, invest)
         val isDraw = rawWin in setOf("equal", "draw") ||
             (rawWin !in setOf("loose", "loss", "lose") && kotlin.math.abs(roundedPnl) < 0.01 && closeProfit != null && closeProfit > 0.0)
         val won = rawWin == "win" || isDraw || (rawWin !in setOf("loose", "loss", "lose") && roundedPnl > 0.0)

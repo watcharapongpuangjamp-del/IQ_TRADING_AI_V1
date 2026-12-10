@@ -2,6 +2,7 @@ package com.example.engine
 
 import com.example.data.remote.BackendConnectorClient
 import com.example.data.remote.IqOptionDirectClient
+import com.example.data.remote.IqOptionProtocolCodec
 import com.example.data.repository.LocalTradingRepository
 import com.example.model.Candle
 import com.example.model.ExecutionMode
@@ -230,23 +231,24 @@ class OrderReconciliationCoordinator(
                 !brokerId.isNullOrBlank() && iqDirectClient != null -> {
                     val settledOpt = iqQueryResults[entry.orderId]
                     if (settledOpt != null) {
+                        val safePnl = IqOptionProtocolCodec.normalizeSignedBrokerPnl(settledOpt.pnl, entry.amount)
                         val finalStatus = if (settledOpt.won || settledOpt.isDraw) TradeStatus.WON else TradeStatus.LOST
                         repository.settleTrade(
                             tradeId = entry.orderId,
                             exitPrice = settledOpt.exitPrice,
                             status = finalStatus,
-                            pnl = settledOpt.pnl
+                            pnl = safePnl
                         )
                         repository.updateOrderLedgerStatus(
                             orderId = entry.orderId,
                             lifecycleState = OrderLifecycleState.SETTLED,
                             exitPrice = settledOpt.exitPrice,
-                            pnl = settledOpt.pnl,
+                            pnl = safePnl,
                             retryCount = entry.retryCount + 1,
                             lastError = null
                         )
-                        onLocalBalanceSettled(entry.amount + settledOpt.pnl)
-                        onOrderSettled(entry, settledOpt.exitPrice, settledOpt.pnl, settledOpt.won || settledOpt.isDraw)
+                        onLocalBalanceSettled(entry.amount + safePnl)
+                        onOrderSettled(entry, settledOpt.exitPrice, safePnl, settledOpt.won || settledOpt.isDraw)
                         settledCount++
                     } else if (
                         entry.executionMode == ExecutionMode.SIMULATION &&
