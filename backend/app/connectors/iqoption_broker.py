@@ -828,7 +828,7 @@ class IQOptionBrokerConnector(BrokerConnector):
         snap = self._init_snapshot
         if snap and snap.get("candidates"):
             age_sec = time.time() - float(snap.get("fetched_at", 0.0))
-            if 0.0 <= age_sec <= 15.0:
+            if 0.0 <= age_sec <= 45.0:
                 open_list = [
                     c for c in snap["candidates"]
                     if c.get("tradable") is True
@@ -853,10 +853,12 @@ class IQOptionBrokerConnector(BrokerConnector):
         tf_sec = 60 if timeframe == "1m" else (300 if timeframe == "5m" else 900)
         await self._ensure_init_data(force=False)
         targets = self._resolve_targets(instrument, tf_sec)
-        candidates = [int(t["active_id"]) for t in targets] + [
-            self._active_id_cache.get(instrument, PRIMARY_ACTIVE_IDS.get(instrument, 1)),
-            OTC_ACTIVE_IDS.get(instrument, 76),
-        ]
+        if not targets:
+            raise RuntimeError(
+                f"Asset availability is CLOSED or UNKNOWN for {instrument} ({timeframe}); "
+                "refusing candle lookup against guessed active IDs."
+            )
+        candidates = [int(t["active_id"]) for t in targets]
         seen: set[int] = set()
         unique_candidates = [cid for cid in candidates if not (cid in seen or seen.add(cid))]
 
