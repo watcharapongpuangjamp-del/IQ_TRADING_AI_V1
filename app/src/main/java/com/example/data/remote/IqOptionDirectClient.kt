@@ -297,8 +297,10 @@ object IqOptionProtocolCodec {
 
         if (initSnapshot != null) {
             val openMatches = initSnapshot.candidates.filter { it.isTradableNow }
-            val fallbackEnabledMatches = initSnapshot.candidates.filter { it.enabled && !it.isSuspended }
-            for (pool in listOf(openMatches, fallbackEnabledMatches)) {
+            // Execution candidates must be confirmed OPEN by the broker snapshot.
+            // Enabled-but-out-of-schedule assets are displayable, never executable.
+            val pools = listOf(openMatches)
+            for (pool in pools) {
                 if (pool.isEmpty()) continue
                 if (explicitOtc) {
                     pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == preferredType }.forEach(::addCandidate)
@@ -313,28 +315,8 @@ object IqOptionProtocolCodec {
             }
         }
 
-        if (ordered.isEmpty()) {
-            val fallbackIds = candidateActiveIds(instrument, cachedActiveId)
-            val types = listOf(preferredType, alternateType)
-            for (optType in types) {
-                for (aid in fallbackIds) {
-                    val isOtc = OTC_ACTIVE_IDS[instrument] == aid && PRIMARY_ACTIVE_IDS[instrument] != aid
-                    addCandidate(
-                        TradableActiveCandidate(
-                            activeId = aid,
-                            rawName = if (isOtc) otcTicker else rootTicker,
-                            normalizedTicker = if (isOtc) otcTicker else rootTicker,
-                            optionTypeId = optType,
-                            isOtc = isOtc,
-                            enabled = true,
-                            isSuspended = false,
-                            scheduleOpen = true,
-                            profitPercent = fallbackProfitPercent
-                        )
-                    )
-                }
-            }
-        }
+        // Fail closed: never synthesize an OPEN candidate from a cached/static active ID.
+        // A missing or empty broker snapshot means availability is UNKNOWN, not tradable.
         return ordered
     }
 
