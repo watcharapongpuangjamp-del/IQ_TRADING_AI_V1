@@ -922,18 +922,17 @@ class IQOptionBrokerConnector(BrokerConnector):
 
         # Refresh broker availability immediately before execution; never trade from stale cache.
         await self._ensure_init_data(force=True)
-        targets = self._resolve_targets(instrument, expiry_seconds)
+        targets = [
+            target for target in self._resolve_targets(instrument, expiry_seconds)
+            if target.get("payout_verified") is True
+            and 1 <= int(target.get("profit_percent") or 0) <= 99
+        ]
         if not targets:
             raise RuntimeError(
-                f"Asset unavailable or unverified at broker for {instrument} / {expiry_seconds}s. "
+                f"No broker-confirmed OPEN asset with verified payout for {instrument} / {expiry_seconds}s. "
                 "Order blocked (fail-closed)."
             )
-        selected = targets[0]
-        if not selected.get("payout_verified"):
-            raise RuntimeError(
-                f"Broker payout is unavailable/unverified for {instrument}. Order blocked."
-            )
-        default_profit = int(selected["profit_percent"])
+        default_profit = int(targets[0]["profit_percent"])
 
         corr = correlation_id or f"corr_{uuid.uuid4().hex[:10]}"
         latest_price = 0.0
