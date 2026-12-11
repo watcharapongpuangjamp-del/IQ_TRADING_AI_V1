@@ -344,6 +344,8 @@ class ExampleRobolectricTest {
       composeTestRule.onAllNodesWithTag("terminal_lazy_column").fetchSemanticsNodes().isNotEmpty()
     }
 
+    composeTestRule.onNodeWithTag("terminal_tab_tools").performClick()
+    composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("terminal_lazy_column")
       .performScrollToNode(hasTestTag("terminal_command_card"))
     composeTestRule.onNodeWithTag("terminal_command_card").assertExists()
@@ -407,6 +409,8 @@ class ExampleRobolectricTest {
       composeTestRule.onAllNodesWithTag("terminal_lazy_column").fetchSemanticsNodes().isNotEmpty()
     }
 
+    composeTestRule.onNodeWithTag("terminal_tab_risk").performClick()
+    composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("terminal_lazy_column")
       .performScrollToNode(hasTestTag("terminal_risk_settings_card"))
     composeTestRule.onNodeWithTag("terminal_risk_settings_card").assertExists()
@@ -449,6 +453,8 @@ class ExampleRobolectricTest {
       composeTestRule.onAllNodesWithTag("terminal_lazy_column").fetchSemanticsNodes().isNotEmpty()
     }
 
+    composeTestRule.onNodeWithTag("terminal_tab_risk").performClick()
+    composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("terminal_lazy_column")
       .performScrollToNode(hasTestTag("terminal_auto_trade_telemetry_card"))
     composeTestRule.onNodeWithTag("terminal_auto_trade_telemetry_card").assertExists()
@@ -588,5 +594,53 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("backtest_metric_win_rate").performScrollTo().assertExists()
     composeTestRule.onNodeWithTag("backtest_metric_profit_factor").performScrollTo().assertExists()
     composeTestRule.onNodeWithTag("backtest_metric_max_drawdown").performScrollTo().assertExists()
+  }
+
+  @Test
+  fun `terminal organizes panels into four category tabs instead of piling everything on trade tab`() {
+    composeTestRule.setContent {
+      IQTradingTheme {
+        AppNavigation()
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("auth_quick_demo_button").performScrollTo().performClick()
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      composeTestRule.onAllNodesWithTag("terminal_tab_trade").fetchSemanticsNodes().isNotEmpty()
+    }
+
+    // Default Trade tab shows focused trading cockpit and excludes Risk/CLI clutter
+    composeTestRule.onNodeWithTag("terminal_tab_ai").assertExists()
+    composeTestRule.onNodeWithTag("terminal_tab_risk").assertExists()
+    composeTestRule.onNodeWithTag("terminal_tab_tools").assertExists()
+    composeTestRule.onNodeWithTag("terminal_risk_settings_card").assertDoesNotExist()
+    composeTestRule.onNodeWithTag("terminal_command_card").assertDoesNotExist()
+    composeTestRule.onNodeWithTag("terminal_lazy_column")
+      .performScrollToNode(hasTestTag("terminal_quick_signal_card"))
+    composeTestRule.onNodeWithTag("terminal_quick_signal_card").assertExists()
+
+    // Navigate from Quick Signal shortcut to AI Analysis tab
+    composeTestRule.onNodeWithTag("open_ai_details_chip").performScrollTo().performClick()
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      composeTestRule.onAllNodesWithTag("terminal_ai_detail_card").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeTestRule.onNodeWithTag("terminal_ai_detail_card").assertExists()
+    composeTestRule.onNodeWithTag("terminal_lazy_column")
+      .performScrollToNode(hasTestTag("terminal_ml_model_selector"))
+    composeTestRule.onNodeWithTag("terminal_ml_model_selector").assertExists()
+
+    // Navigate to Auto & Risk tab
+    composeTestRule.onNodeWithTag("terminal_tab_risk").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("terminal_lazy_column")
+      .performScrollToNode(hasTestTag("terminal_risk_settings_card"))
+    composeTestRule.onNodeWithTag("terminal_risk_settings_card").assertExists()
+
+    // Navigate to System & CLI tab
+    composeTestRule.onNodeWithTag("terminal_tab_tools").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("terminal_lazy_column")
+      .performScrollToNode(hasTestTag("terminal_command_card"))
+    composeTestRule.onNodeWithTag("terminal_command_card").assertExists()
   }
 }
