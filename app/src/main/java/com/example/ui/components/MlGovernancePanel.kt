@@ -67,6 +67,8 @@ fun MlGovernancePanel(
     onSelectMlModel: (String) -> Unit = {},
     mlCalibrations: List<LocalMlCalibrationState> = emptyList(),
     onCalibrateLocalMl: () -> Unit = {},
+    onTrainLocalMl: () -> Unit = onCalibrateLocalMl,
+    onRollbackLocalMl: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -238,12 +240,13 @@ fun MlGovernancePanel(
 
                 if (localCalState != null) {
                     Text(
-                        text = "Samples: ${localCalState.sampleCount} ไม้ • Platt (${String.format("%.2f", localCalState.plattSlope)}, ${String.format("%+.2f", localCalState.plattIntercept)})",
+                        text = "v${localCalState.modelVersion} • ${localCalState.datasetVersion} • ${localCalState.checkpointStatus} • Samples: ${localCalState.sampleCount} ไม้",
                         style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
                         color = tradingColors.cyan
                     )
                     Text(
-                        text = "OOS Acc ${(localCalState.outOfSampleAccuracy * 100).toInt()}% • Brier ${String.format("%.4f", localCalState.brierScore)} • ECE ${String.format("%.4f", localCalState.expectedCalibrationError)} • Live Win ${(localCalState.liveWinRate * 100).toInt()}%",
+                        text = "OOS Acc ${(localCalState.outOfSampleAccuracy * 100).toInt()}% • Brier ${String.format("%.4f", localCalState.brierScore)} • ECE ${String.format("%.4f", localCalState.expectedCalibrationError)} • Platt (${String.format("%.2f", localCalState.plattSlope)}, ${String.format("%+.2f", localCalState.plattIntercept)})",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -275,10 +278,26 @@ fun MlGovernancePanel(
                     )
                 } else {
                     Text(
-                        text = "ยังไม่มีผล Calibration บนอุปกรณ์ (ระบบจะปรับเทียบอัตโนมัติเมื่อปิดผลเทรดครบ 8 ไม้ หรือกดปุ่มด้านล่าง)",
+                        text = "ยังไม่มีผล Calibration บนอุปกรณ์ (ระบบจะปรับเทียบอัตโนมัติเมื่อปิดผลเทรดครบ 8 ไม้ หรือกดปุ่มเทรนด้านล่าง)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+
+                Button(
+                    onClick = onTrainLocalMl,
+                    enabled = !isBusy,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = tradingColors.cyan,
+                        contentColor = tradingColors.surfaceCanvas
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("train_local_ml_button")
+                ) {
+                    Text("เทรน & ทดสอบ OOS บนมือถือ (Standalone)", fontWeight = FontWeight.Bold)
                 }
 
                 OutlinedButton(
@@ -291,6 +310,32 @@ fun MlGovernancePanel(
                         .testTag("calibrate_local_ml_button")
                 ) {
                     Text("คาลิเบรตโมเดล On-Device จากประวัติเทรดจริง", fontWeight = FontWeight.SemiBold)
+                }
+
+                if (localCalState?.rollbackAvailable == true) {
+                    OutlinedButton(
+                        onClick = { onRollbackLocalMl(localCalState.modelId) },
+                        enabled = !isBusy,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, tradingColors.warning.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("rollback_local_ml_button")
+                    ) {
+                        Icon(
+                            Icons.Rounded.History,
+                            contentDescription = "Rollback On-Device ML Checkpoint",
+                            tint = tradingColors.warning,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Rollback Checkpoint ก่อนหน้า",
+                            color = tradingColors.warning,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }

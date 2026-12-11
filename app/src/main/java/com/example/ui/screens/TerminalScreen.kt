@@ -76,6 +76,7 @@ import com.example.model.TradeDirection
 import com.example.model.UserProfile
 import com.example.ui.components.CandlestickChartPanel
 import com.example.ui.components.CompactStatusStrip
+import com.example.ui.components.LiveRuntimeMonitorCard
 import com.example.ui.components.MultiTimeframeIntelligenceCard
 import com.example.ui.components.SimulatorReplayBarCard
 import com.example.ui.components.TerminalAutoTradeTelemetryCard
@@ -115,6 +116,7 @@ fun TerminalScreen(
     internetStatus: InternetConnectionStatus = InternetConnectionStatus(),
     deviceSecurity: DeviceSecurityReport = DeviceSecurityReport(),
     onRefreshNetworkSecurity: () -> Unit = {},
+    onRefreshRuntimeMonitor: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -229,8 +231,12 @@ fun TerminalScreen(
                             backendConnected -> "REST Connected"
                             else -> "Local Sim Stream"
                         }
+                        val mon = terminalState.runtimeMonitor
+                        val monitorInline = if (mon.streamTickCount > 0L) {
+                            " • #${mon.streamTickCount} (${mon.analysisDurationMs}ms)"
+                        } else ""
                         Text(
-                            text = wsStatusLabel,
+                            text = wsStatusLabel + monitorInline,
                             style = MaterialTheme.typography.labelSmall,
                             color = if (activeWsChannels > 0 || isIqWs) tradingColors.bullish else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.testTag("ws_channel_status_label")
@@ -707,6 +713,68 @@ fun TerminalScreen(
                     }
 
                     if (signal != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val barFg = if (signal.isClosedBarConfirmed) tradingColors.bullish else tradingColors.warning
+                            val barBg = if (signal.isClosedBarConfirmed) tradingColors.bullishContainer else tradingColors.warningContainer
+                            Surface(
+                                color = barBg,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.testTag("closed_bar_status_badge")
+                            ) {
+                                Text(
+                                    text = if (signal.isClosedBarConfirmed) "แท่งปิดยืนยัน (Closed Bar)" else "แท่งกำลังวิ่ง (Live)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = barFg,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+
+                            if (signal.ensembleDirectionSummary.isNotBlank()) {
+                                val ensFg = if (signal.ensembleAgreeCount >= 3) tradingColors.cyan else MaterialTheme.colorScheme.onSurfaceVariant
+                                val ensBg = if (signal.ensembleAgreeCount >= 3) tradingColors.cyanContainer else tradingColors.surfaceCanvas
+                                Surface(
+                                    color = ensBg,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, ensFg.copy(alpha = 0.45f)),
+                                    modifier = Modifier.testTag("ensemble_consensus_badge")
+                                ) {
+                                    Text(
+                                        text = "Ensemble: ${signal.ensembleDirectionSummary}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = ensFg,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            if (!signal.antiChasingPassed) {
+                                Surface(
+                                    color = tradingColors.bearishContainer,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.testTag("anti_chasing_badge")
+                                ) {
+                                    Text(
+                                        text = "Anti-Chasing Filter",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = tradingColors.bearish,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -1234,6 +1302,17 @@ fun TerminalScreen(
                 report = performanceReport,
                 currentRegime = terminalState.signalAnalysis?.regime ?: terminalState.technicalSnapshot?.regime,
                 onOpenAutoTradeAnalytics = onOpenAutoTradeAnalytics
+            )
+        }
+
+        // 5d. Live App Runtime Monitor (Stream Heartbeat, AI Latency, Pipeline & RAM/SQLite)
+        item {
+            LiveRuntimeMonitorCard(
+                snapshot = terminalState.runtimeMonitor,
+                streamTransport = terminalState.streamTransport,
+                executionStage = terminalState.executionStage,
+                onRefreshMonitor = onRefreshRuntimeMonitor,
+                defaultExpanded = false
             )
         }
 

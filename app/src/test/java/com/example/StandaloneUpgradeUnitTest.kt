@@ -18,6 +18,7 @@ import com.example.engine.LiveReadinessEvaluator
 import com.example.engine.LocalBacktestEngine
 import com.example.engine.LocalMlCalibrationEngine
 import com.example.engine.LocalMlModelEngine
+import com.example.engine.LocalStrategySelectorEngine
 import com.example.engine.OrderReconciliationCoordinator
 import com.example.engine.PracticeAutoTradeGuard
 import com.example.engine.TechnicalAnalysisEngine
@@ -40,6 +41,8 @@ import com.example.model.OrderLifecycleState
 import com.example.model.PlayIntegrityVerdictStatus
 import com.example.model.PracticeConnectionMode
 import com.example.model.RiskPolicy
+import com.example.model.RuntimeLogEntry
+import com.example.model.RuntimeMonitorSnapshot
 import com.example.model.SignalAnalysis
 import com.example.model.StrategyConfig
 import com.example.model.TradeDirection
@@ -1483,6 +1486,440 @@ class StandaloneUpgradeUnitTest {
             )
             assertTrue(guardDecision.shouldExecute)
             assertEquals(AutoTradeGuardStatus.ARMED, guardDecision.guardState.status)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `on device chronological ml trainer persists v7 checkpoint metadata auto rolls back and supports manual rollback`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, TradingDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = LocalTradingRepository(db.tradingDao())
+            val candles = buildSyntheticCandles(150)
+            val settled = (1..12).map { i ->
+                TradeRecord(
+                    id = "ml_tr_$i",
+                    userId = "local_trader",
+                    instrument = "EUR/USD",
+                    timeframe = "1m",
+                    direction = "CALL",
+                    mode = "SIMULATION",
+                    amount = 25.0,
+                    entryPrice = 1.085,
+                    exitPrice = 1.086,
+                    status = if (i % 3 == 0) TradeStatus.LOST.name else TradeStatus.WON.name,
+                    pnl = if (i % 3 == 0) -25.0 else 21.25,
+                    strategyName = "EMA Trend Following",
+                    marketRegime = "STRONG_TREND",
+                    confidenceScore = 76,
+                    calibratedProbability = 0.64,
+                    createdAtMillis = 1_700_000_000_000L + i * 60_000L
+                )
+            }
+
+            // 1. Initial chronological 70/30 training
+            val v1 = LocalMlCalibrationEngine.trainAndValidateOnDevice(
+                modelId = LocalMlModelEngine.MODEL_XGB_ENSEMBLE,
+                candles = candles,
+                settledTrades = settled
+            )
+            assertEquals(1, v1.modelVersion)
+            assertEquals("VALIDATED", v1.checkpointStatus)
+            assertTrue(v1.featureWeights.containsKey("ema_weight"))
+            assertTrue(v1.featureWeights.containsKey("macd_weight"))
+            assertTrue(v1.datasetVersion.startsWith("ds_c"))
+
+            // 2. Promote v2 when prior checkpoint isn't unbeatable
+            val v2 = LocalMlCalibrationEngine.trainAndValidateOnDevice(
+                modelId = LocalMlModelEngine.MODEL_XGB_ENSEMBLE,
+                candles = candles,
+                settledTrades = settled,
+                previousState = v1.copy(brierScore = 0.45, outOfSampleAccuracy = 0.40)
+            )
+            assertEquals(2, v2.modelVersion)
+            assertEquals("VALIDATED", v2.checkpointStatus)
+            assertTrue(v2.rollbackAvailable)
+            assertTrue(v2.previousCheckpointJson.isNotBlank())
+
+            // Persist & reload cleanly via Room v7 schema without losing checkpoint metadata or trades
+            repo.createTrade(settled.first())
+            repo.saveMlCalibrationState(v2)
+            val reloaded = repo.getMlCalibrationStatesOnce().first { it.modelId == LocalMlModelEngine.MODEL_XGB_ENSEMBLE }
+            assertEquals(2, reloaded.modelVersion)
+            assertEquals("VALIDATED", reloaded.checkpointStatus)
+            assertTrue(reloaded.rollbackAvailable)
+            assertEquals(v2.featureWeights["ema_weight"] ?: 0.0, reloaded.featureWeights["ema_weight"] ?: -1.0, 1e-6)
+            assertEquals(1, db.tradingDao().getAllTradesOnce("local_trader").size)
+
+            // 3. Degraded update relative to a strong validated checkpoint triggers AUTO_ROLLED_BACK
+            val strongCheckpoint = v2.copy(brierScore = 0.05, outOfSampleAccuracy = 0.95)
+            val rolledBack = LocalMlCalibrationEngine.trainAndValidateOnDevice(
+                modelId = LocalMlModelEngine.MODEL_XGB_ENSEMBLE,
+                candles = candles,
+                settledTrades = settled,
+                previousState = strongCheckpoint
+            )
+            assertEquals("AUTO_ROLLED_BACK", rolledBack.checkpointStatus)
+            assertEquals(0.05, rolledBack.brierScore, 1e-6)
+            assertTrue(rolledBack.driftNotes.contains("Auto-Rollback"))
+
+            // 4. Manual rollback restores v1 snapshot cleanly
+            val manualRestored = LocalMlCalibrationEngine.rollbackToPreviousCheckpoint(reloaded)
+            assertNotNull(manualRestored)
+            assertEquals(1, manualRestored!!.modelVersion)
+            assertEquals("MANUAL_ROLLED_BACK", manualRestored.checkpointStatus)
+            assertFalse(manualRestored.rollbackAvailable)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `four model ensemble consensus and anti chasing filter block intra bar spike chases`() {
+        val baseTime = 1_700_000_000_000L
+        var runningPrice = 1.0800
+        val bullishClosed = (0 until 55).map { i ->
+            val step = if (i in 8..50 && i % 4 == 0) -0.00014 else 0.00017
+            val open = runningPrice
+            val close = open + step
+            runningPrice = close
+            Candle(
+                timestampMillis = baseTime + (i * 60_000L),
+                open = open,
+                high = maxOf(open, close) + 0.00006,
+                low = minOf(open, close) - 0.00005,
+                close = close,
+                volume = 150.0
+            )
+        }
+        val strategy = StrategyConfig(instrument = "EUR/USD", minConfidence = 50)
+        val closedSnap = TechnicalAnalysisEngine.analyze(bullishClosed, strategy)
+
+        // Normal forming bar -> consensus passes & anti-chasing passes
+        val normalLiveBar = Candle(
+            timestampMillis = baseTime + (55 * 60_000L),
+            open = bullishClosed.last().close,
+            high = bullishClosed.last().close + 0.00012,
+            low = bullishClosed.last().close - 0.00004,
+            close = bullishClosed.last().close + 0.00008,
+            volume = 120.0
+        )
+        val healthySignal = LocalMlModelEngine.evaluateWithEnsemble(
+            confirmedCandles = bullishClosed,
+            confirmedSnapshot = closedSnap,
+            strategy = strategy,
+            selectedModelId = LocalMlModelEngine.MODEL_XGB_ENSEMBLE,
+            liveFormingCandle = normalLiveBar,
+            isClosedBarConfirmed = true
+        )
+        assertEquals(TradeDirection.CALL, healthySignal.direction)
+        assertEquals(4, healthySignal.ensembleTotalModels)
+        assertTrue(healthySignal.ensembleDirectionSummary.isNotBlank())
+        assertTrue(healthySignal.antiChasingPassed)
+        assertTrue(healthySignal.isClosedBarConfirmed)
+
+        // Extreme +5 ATR overextended forming bar -> anti-chasing blocks execution
+        val spikeLiveBar = Candle(
+            timestampMillis = baseTime + (55 * 60_000L),
+            open = bullishClosed.last().close,
+            high = bullishClosed.last().close + (closedSnap.atr.coerceAtLeast(0.0002) * 5.2),
+            low = bullishClosed.last().close,
+            close = bullishClosed.last().close + (closedSnap.atr.coerceAtLeast(0.0002) * 5.0),
+            volume = 350.0
+        )
+        val spikeSignal = LocalMlModelEngine.evaluateWithEnsemble(
+            confirmedCandles = bullishClosed,
+            confirmedSnapshot = closedSnap,
+            strategy = strategy,
+            selectedModelId = LocalMlModelEngine.MODEL_XGB_ENSEMBLE,
+            liveFormingCandle = spikeLiveBar,
+            isClosedBarConfirmed = true
+        )
+        assertFalse(spikeSignal.antiChasingPassed)
+        assertEquals(TradeDirection.NO_TRADE, spikeSignal.direction)
+        assertTrue(spikeSignal.liveBarDivergenceNote.contains("Anti-Chasing"))
+
+        // Even if caller supplies an antiChasingPassed=false directional signal, PracticeAutoTradeGuard rejects it
+        val guardBlocked = PracticeAutoTradeGuard.evaluate(
+            isAuthenticated = true,
+            executionMode = ExecutionMode.SIMULATION,
+            riskPolicy = RiskPolicy(autoTradeEnabled = true, maxTradeAmount = 50.0),
+            todaySummary = null,
+            openExposure = 0.0,
+            activeOpenTradesCount = 0,
+            unresolvedOrdersCount = 0,
+            replayActive = false,
+            isOrderInFlight = false,
+            dataQuality = DataQualitySummary(valid = true, candleCount = 56),
+            strategy = strategy,
+            selectedModule = null,
+            signal = healthySignal.copy(
+                direction = TradeDirection.CALL,
+                calibratedProbability = 0.69,
+                confidenceScore = 82,
+                antiChasingPassed = false,
+                liveBarDivergenceNote = "Anti-Chasing test block"
+            ),
+            mtfReport = null,
+            lastLossTimestampMillis = null,
+            lastAutoOrderAtMillis = 0L,
+            allowUnknownAndDriftInPractice = true
+        )
+        assertFalse(guardBlocked.shouldExecute)
+        assertEquals(AutoTradeGuardStatus.WAIT_SIGNAL, guardBlocked.guardState.status)
+    }
+
+    @Test
+    fun `asset and regime conditioned strategy selector isolates empirical win rate per instrument`() {
+        val candles = buildSyntheticCandles(90)
+        val trades = listOf(
+            TradeRecord(
+                id = "eur_1", userId = "local_trader", instrument = "EUR/USD-OTC (Digital #1)",
+                status = TradeStatus.WON.name, amount = 25.0, pnl = 21.25,
+                strategyName = "EMA Trend Following", marketRegime = "STRONG_TREND"
+            ),
+            TradeRecord(
+                id = "eur_2", userId = "local_trader", instrument = "EUR/USD-OTC",
+                status = TradeStatus.WON.name, amount = 25.0, pnl = 21.25,
+                strategyName = "EMA Trend Following", marketRegime = "STRONG_TREND"
+            ),
+            TradeRecord(
+                id = "eur_3", userId = "local_trader", instrument = "EUR/USD-OTC",
+                status = TradeStatus.WON.name, amount = 25.0, pnl = 21.25,
+                strategyName = "EMA Trend Following", marketRegime = "STRONG_TREND"
+            ),
+            TradeRecord(
+                id = "gbp_1", userId = "local_trader", instrument = "GBP/USD",
+                status = TradeStatus.LOST.name, amount = 25.0, pnl = -25.0,
+                strategyName = "EMA Trend Following", marketRegime = "STRONG_TREND"
+            ),
+            TradeRecord(
+                id = "gbp_2", userId = "local_trader", instrument = "GBP/USD",
+                status = TradeStatus.LOST.name, amount = 25.0, pnl = -25.0,
+                strategyName = "EMA Trend Following", marketRegime = "STRONG_TREND"
+            ),
+            TradeRecord(
+                id = "gbp_3", userId = "local_trader", instrument = "GBP/USD",
+                status = TradeStatus.LOST.name, amount = 25.0, pnl = -25.0,
+                strategyName = "EMA Trend Following", marketRegime = "STRONG_TREND"
+            )
+        )
+
+        val eurReport = LocalStrategySelectorEngine.evaluate(
+            candles = candles,
+            currentRegime = MarketRegime.STRONG_TREND,
+            settledTrades = trades,
+            instrument = "EUR/USD-OTC"
+        )
+        val gbpReport = LocalStrategySelectorEngine.evaluate(
+            candles = candles,
+            currentRegime = MarketRegime.STRONG_TREND,
+            settledTrades = trades,
+            instrument = "GBP/USD"
+        )
+
+        val emaOnEur = eurReport.strategies.first { it.strategyId == "ema_trend_following" }
+        val emaOnGbp = gbpReport.strategies.first { it.strategyId == "ema_trend_following" }
+
+        assertEquals(3, emaOnEur.assetEmpiricalTrades)
+        assertEquals(100.0, emaOnEur.assetEmpiricalWinRate, 1e-6)
+        assertEquals(3, emaOnGbp.assetEmpiricalTrades)
+        assertEquals(0.0, emaOnGbp.assetEmpiricalWinRate, 1e-6)
+        assertTrue(emaOnEur.selectionScore > emaOnGbp.selectionScore)
+    }
+
+    @Test
+    fun `runtime monitor snapshot tracks real heartbeat and redacts sensitive secrets`() {
+        val rawMsg = "Stream error token=super_secret_token_9911 ssid=abc12345"
+        val redacted = com.example.security.SecretRedactor.redact(rawMsg, "super_secret_token_9911", "abc12345")
+        val entry = RuntimeLogEntry(
+            timestampMillis = 1_700_000_001_000L,
+            source = "STREAM",
+            message = redacted,
+            isAlert = true
+        )
+        val snapshot = RuntimeMonitorSnapshot(
+            lastHeartbeatMillis = 1_700_000_001_000L,
+            streamTickCount = 42L,
+            lastTickIntervalMs = 1200L,
+            analysisDurationMs = 9L,
+            candlesBufferedCount = 120,
+            autoTradeCycleCount = 14,
+            lastAutoDecisionReason = "WAIT_SIGNAL: รอจังหวะ",
+            executionStageLabel = "0/11 IDLE",
+            openPendingOrdersCount = 0,
+            jvmHeapUsedMb = 48,
+            jvmHeapMaxMb = 512,
+            roomDatabaseHealthy = true,
+            recentEvents = listOf(entry)
+        )
+        assertEquals(42L, snapshot.streamTickCount)
+        assertTrue(snapshot.roomDatabaseHealthy)
+        assertEquals(1, snapshot.recentEvents.size)
+        assertFalse(snapshot.recentEvents.first().message.contains("super_secret_token_9911"))
+        assertFalse(snapshot.recentEvents.first().message.contains("abc12345"))
+    }
+
+    @Test
+    fun `iq option codec handles json null win, json array ids, micro quotes, and unpopulated zero pnl`() {
+        val codec = IqOptionProtocolCodec
+
+        // 1. JSON "win": null (which Android JSONObject.optString turns into "null") with win_enrolled_amount
+        // must infer WIN from payout amount rather than falling into LOST!
+        val nullWinPayload = JSONObject(
+            """
+            {
+              "id": [14528478695],
+              "is_closed": true,
+              "status": "closed",
+              "win": null,
+              "amount": 12.50,
+              "win_enrolled_amount": 22.88,
+              "value": 1085230,
+              "close_value": 1085410
+            }
+            """.trimIndent()
+        )
+        val parsedNullWin = codec.parseOptionSettlement(
+            msg = nullWinPayload,
+            fallbackStake = 12.50,
+            fallbackEntryPrice = 1.08523,
+            fallbackOptionId = "14528478695"
+        )
+        assertNotNull(parsedNullWin)
+        assertTrue(parsedNullWin!!.won)
+        assertEquals(10.38, parsedNullWin.pnl, 1e-6)
+        assertEquals(1.08523, parsedNullWin.entryPrice, 1e-6)
+        assertEquals(1.08541, parsedNullWin.exitPrice, 1e-6)
+
+        // 2. Closed option with no win field and no payout/pnl must return null rather than fabricating LOST
+        val ambiguousClosed = JSONObject(
+            """{"id": 999888, "is_closed": true, "status": "closed", "win": null, "amount": 25.0}"""
+        )
+        assertNull(codec.parseOptionSettlement(ambiguousClosed, fallbackStake = 25.0, fallbackEntryPrice = 1.0850))
+
+        // 3. Position with unpopulated "pnl": 0 alongside "close_profit": 45.75 must return +20.75 WON
+        val zeroPnlWinPos = JSONObject(
+            """
+            {
+              "id": "pos_76_win",
+              "external_id": 14528478701,
+              "status": "closed",
+              "invest": 25.0,
+              "pnl": 0.0,
+              "close_profit": 45.75,
+              "open_quote": 1.0850,
+              "close_quote": 1.0857,
+              "raw_event": {"win": null, "is_closed": true, "order_ids": [14528478701]}
+            }
+            """.trimIndent()
+        )
+        assertTrue(codec.positionMatchesOptionId(zeroPnlWinPos, "14528478701"))
+        val posSettled = codec.parsePositionSettlement("14528478701", zeroPnlWinPos, 25.0, 1.0850)
+        assertNotNull(posSettled)
+        assertTrue(posSettled!!.won)
+        assertEquals(20.75, posSettled.pnl, 1e-6)
+
+        // 4. get-options-v2 with closed_options array ID [14528478699]
+        val getOptionsMsg = JSONObject(
+            """
+            {
+              "turbo": {
+                "closed_options": [
+                  {
+                    "id": [14528478699],
+                    "win": "win",
+                    "amount": 25.0,
+                    "win_amount": 45.75,
+                    "value": 1.0850,
+                    "exp_value": 1.0856,
+                    "is_closed": true
+                  }
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        val parsedArrayId = codec.parseGetOptionsSettlement(getOptionsMsg, "14528478699", 25.0, 1.0850)
+        assertNotNull(parsedArrayId)
+        assertTrue(parsedArrayId!!.won)
+        assertEquals(20.75, parsedArrayId.pnl, 1e-6)
+
+        // 5. Open option micro-pip quote normalization
+        val openFrame = JSONObject(
+            """{"name":"option","status":2000,"msg":{"id":14528478777,"value":1085230,"expired":1700000120}}"""
+        )
+        val ack = codec.parseOpenOptionResponse(openFrame, 1700000120L, 3, 76, 1.08520)
+        assertTrue(ack.accepted)
+        assertEquals(1.08523, ack.entryPrice, 1e-6)
+    }
+
+    @Test
+    fun `expiry closing candle selects bar closing at expiry instead of post-expiry bar`() {
+        val barBefore = Candle(timestampMillis = 1_700_000_040_000L, open = 1.0850, high = 1.0860, low = 1.0848, close = 1.0858, volume = 50.0)
+        val barAtOrAfterExpiry = Candle(timestampMillis = 1_700_000_100_000L, open = 1.0858, high = 1.0859, low = 1.0840, close = 1.0842, volume = 50.0)
+        val expiryMillis = 1_700_000_100_000L
+
+        val picked = OrderReconciliationCoordinator.findExpiryClosingCandle(
+            candles = listOf(barAtOrAfterExpiry, barBefore),
+            expiresAtMillis = expiryMillis
+        )
+        assertNotNull(picked)
+        assertEquals(1_700_000_040_000L, picked!!.timestampMillis)
+        assertEquals(1.0858, picked.close, 1e-6)
+        assertEquals(76, OrderReconciliationCoordinator.extractActiveIdFromLabel("EUR/USD (OTC #76)"))
+    }
+
+    @Test
+    fun `retroactive broker settlement reconciliation updates room trade and daily summary`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, TradingDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val repo = LocalTradingRepository(db.tradingDao())
+            val uid = "local_trader"
+            val nowMs = System.currentTimeMillis()
+            val todayKey = repo.dateKeyForTimestamp(nowMs)
+
+            // Seed candle-fallback mis-settled trade (-$12.50 LOST)
+            repo.createTrade(
+                TradeRecord(
+                    id = "iq_14528478695",
+                    userId = uid,
+                    instrument = "EUR/USD (OTC #76)",
+                    timeframe = "1m",
+                    direction = "CALL",
+                    mode = "SIMULATION",
+                    amount = 12.50,
+                    payoutRate = 0.83,
+                    entryPrice = 1.0850,
+                    exitPrice = 1.0848,
+                    status = TradeStatus.LOST.name,
+                    pnl = -12.50,
+                    createdAtMillis = nowMs - 60_000L
+                )
+            )
+            repo.recomputeDailySummariesForDates(uid, setOf(todayKey)).getOrThrow()
+
+            // Reconcile with real IQ Option settlement (+$10.38 WON)
+            repo.settleTrade("iq_14528478695", 1.0854, TradeStatus.WON, 10.38).getOrThrow()
+            repo.recomputeDailySummariesForDates(uid, setOf(todayKey)).getOrThrow()
+
+            val updatedTrade = db.tradingDao().getTradeById("iq_14528478695")
+            assertNotNull(updatedTrade)
+            assertEquals("WON", updatedTrade!!.status)
+            assertEquals(10.38, updatedTrade.pnl, 1e-6)
+
+            val summary = db.tradingDao().getDailySummaryOnce("${uid}_$todayKey")
+            assertNotNull(summary)
+            assertEquals(1, summary!!.wins)
+            assertEquals(0, summary.losses)
+            assertEquals(10.38, summary.netPnl, 1e-6)
         } finally {
             db.close()
         }

@@ -97,18 +97,21 @@ object LocalMlModelEngine {
 
         val locals = BUILTIN_MODELS.map { local ->
             val cal = calibrationMap[local.modelId]
-            if (cal != null && cal.sampleCount >= 8) {
+            if (cal != null && (cal.sampleCount >= 8 || cal.checkpointStatus in setOf("VALIDATED", "AUTO_ROLLED_BACK", "MANUAL_ROLLED_BACK"))) {
                 val driftTag = when (cal.driftStatus) {
                     com.example.model.DriftStatus.DRIFT_DETECTED -> "DRIFT"
                     com.example.model.DriftStatus.WARNING -> "WARN"
-                    com.example.model.DriftStatus.HEALTHY -> "CAL (${cal.sampleCount})"
+                    com.example.model.DriftStatus.HEALTHY -> when (cal.checkpointStatus) {
+                        "AUTO_ROLLED_BACK" -> "ROLLBACK v${cal.modelVersion}"
+                        else -> if (cal.sampleCount >= 8) "CAL (${cal.sampleCount})" else "TRN v${cal.modelVersion}"
+                    }
                 }
                 local.copy(
                     accuracy = cal.outOfSampleAccuracy,
                     brierScore = cal.brierScore,
                     isSelected = local.modelId == selectedModelId,
                     statusLabel = driftTag,
-                    description = "${local.description} • ECE=${String.format("%.3f", cal.expectedCalibrationError)}"
+                    description = "${local.description} • v${cal.modelVersion} (${cal.datasetVersion}) • ECE=${String.format("%.3f", cal.expectedCalibrationError)}"
                 )
             } else {
                 local.copy(isSelected = local.modelId == selectedModelId)
@@ -127,6 +130,178 @@ object LocalMlModelEngine {
         BUILTIN_MODELS.firstOrNull { it.modelId == modelId }?.let { return it.algorithm }
         backendModels.firstOrNull { it.modelId == modelId }?.let { return it.algorithm }
         return "xgb_boosting"
+    }
+
+    /**
+     * Evaluates all 4 built-in on-device models (XGBoost, HistGBM, Random Forest, Logistic+Platt)
+     * on confirmed closed candles, computes 4-model directional consensus, and applies an
+     * anti-chasing / wick-exhaustion check against the live forming candle.
+     */
+    fun evaluateWithEnsemble(
+        confirmedCandles: List<Candle>,
+        confirmedSnapshot: TechnicalSnapshot,
+        strategy: StrategyConfig,
+        selectedModelId: String = MODEL_XGB_ENSEMBLE,
+        calibrations: List<com.example.model.LocalMlCalibrationState> = emptyList(),
+        liveFormingCandle: Candle? = null,
+        isClosedBarConfirmed: Boolean = true
+    ): SignalAnalysis {
+        val calMap = calibrations.associateBy { it.modelId }
+        val primaryId = BUILTIN_MODELS.firstOrNull { it.modelId == selectedModelId }?.modelId ?: MODEL_XGB_ENSEMBLE
+        val primarySignal = evaluate(
+            candles = confirmedCandles,
+            snapshot = confirmedSnapshot,
+            strategy = strategy,
+            selectedModelId = primaryId,
+            calibrationState = calMap[primaryId]
+        )
+
+        if (confirmedCandles.size < 25) {
+            return primarySignal.copy(
+                isClosedBarConfirmed = isClosedBarConfirmed,
+                ensembleAgreeCount = 0,
+                ensembleTotalModels = BUILTIN_MODELS.size,
+                ensembleDirectionSummary = "0/${BUILTIN_MODELS.size} WAIT"
+            )
+        }
+
+        val allModelSignals = BUILTIN_MODELS.map { spec ->
+            evaluate(
+                candles = confirmedCandles,
+                snapshot = confirmedSnapshot,
+                strategy = strategy,
+                selectedModelId = spec.modelId,
+                calibrationState = calMap[spec.modelId]
+            )
+        }
+
+        val callCount = allModelSignals.count { it.direction == TradeDirection.CALL }
+        val putCount = allModelSignals.count { it.direction == TradeDirection.PUT }
+        val totalModels = BUILTIN_MODELS.size
+
+        val targetDirection = when {
+            primarySignal.direction != TradeDirection.NO_TRADE -> primarySignal.direction
+            callCount > putCount -> TradeDirection.CALL
+            putCount > callCount -> TradeDirection.PUT
+            else -> TradeDirection.NO_TRADE
+        }
+        val agreeCount = when (targetDirection) {
+            TradeDirection.CALL -> callCount
+            TradeDirection.PUT -> putCount
+            TradeDirection.NO_TRADE -> allModelSignals.count { it.direction == TradeDirection.NO_TRADE }
+        }
+        val consensusSummary = when {
+            callCount >= 3 -> "$callCount/$totalModels CALL"
+            putCount >= 3 -> "$putCount/$totalModels PUT"
+            targetDirection != TradeDirection.NO_TRADE -> "$agreeCount/$totalModels ${targetDirection.name}"
+            else -> "$callCount↑ / $putCount↓ SPLIT"
+        }
+
+        val supporting = primarySignal.supportingEvidence.toMutableList()
+        val contradicting = primarySignal.contradictingEvidence.toMutableList()
+        var conf = primarySignal.confidenceScore
+        var prob = primarySignal.calibratedProbability
+        var direction = primarySignal.direction
+
+        if (direction != TradeDirection.NO_TRADE) {
+            when {
+                agreeCount >= 3 -> {
+                    conf += 5
+                    prob += 0.02
+                    supporting.add(0, "4-Model Ensemble Consensus: $agreeCount/$totalModels เห็นพ้อง $direction")
+                }
+                agreeCount == 2 && ((direction == TradeDirection.CALL && putCount >= 2) || (direction == TradeDirection.PUT && callCount >= 2)) -> {
+                    conf -= 10
+                    prob -= 0.04
+                    contradicting.add(0, "Ensemble ขัดแย้ง ($callCount CALL vs $putCount PUT) — ลดความมั่นใจ")
+                }
+                agreeCount <= 1 -> {
+                    conf -= 10
+                    prob -= 0.04
+                    contradicting.add(0, "โมเดลอื่นไม่ยืนยัน ($agreeCount/$totalModels เห็นพ้อง $direction)")
+                }
+            }
+        } else if (agreeCount >= 3 && targetDirection != TradeDirection.NO_TRADE) {
+            contradicting.add("Ensemble โน้มเอียง $consensusSummary แต่โมเดลหลักยังไม่ผ่านเกณฑ์")
+        }
+
+        // Anti-chasing / intra-bar spike & wick exhaustion check on the live forming candle
+        var antiChasingPassed = true
+        var liveDivergenceNote = ""
+        if (liveFormingCandle != null && direction != TradeDirection.NO_TRADE) {
+            val closedClose = confirmedCandles.last().close.coerceAtLeast(1e-6)
+            val atr = confirmedSnapshot.atr.coerceAtLeast(closedClose * 0.0004).coerceAtLeast(1e-6)
+            val liveDelta = liveFormingCandle.close - closedClose
+            val liveAtrStretch = abs(liveDelta) / atr
+            val barRange = (liveFormingCandle.high - liveFormingCandle.low).coerceAtLeast(1e-9)
+            val upperWickRatio = (liveFormingCandle.high - max(liveFormingCandle.open, liveFormingCandle.close)) / barRange
+            val lowerWickRatio = (minOf(liveFormingCandle.open, liveFormingCandle.close) - liveFormingCandle.low) / barRange
+
+            when {
+                direction == TradeDirection.CALL && liveDelta > 0 && liveAtrStretch > 2.1 -> {
+                    antiChasingPassed = false
+                    liveDivergenceNote = "Anti-Chasing: แท่งปัจจุบันดีดแรงเกิน ${String.format("%.1f", liveAtrStretch)}x ATR เสี่ยงไล่ราคา"
+                }
+                direction == TradeDirection.PUT && liveDelta < 0 && liveAtrStretch > 2.1 -> {
+                    antiChasingPassed = false
+                    liveDivergenceNote = "Anti-Chasing: แท่งปัจจุบันทิ้งตัวแรงเกิน ${String.format("%.1f", liveAtrStretch)}x ATR เสี่ยงไล่ราคา"
+                }
+                direction == TradeDirection.CALL && upperWickRatio >= 0.72 && barRange > atr * 0.8 -> {
+                    antiChasingPassed = false
+                    liveDivergenceNote = "Anti-Chasing: พบไส้เทียนด้านบนยาว ${(upperWickRatio * 100).toInt()}% (แรงเทขายกดตัว)"
+                }
+                direction == TradeDirection.PUT && lowerWickRatio >= 0.72 && barRange > atr * 0.8 -> {
+                    antiChasingPassed = false
+                    liveDivergenceNote = "Anti-Chasing: พบไส้เทียนด้านล่างยาว ${(lowerWickRatio * 100).toInt()}% (แรงซื้อดีดกลับ)"
+                }
+                direction == TradeDirection.CALL && liveDelta < -(atr * 1.4) -> {
+                    antiChasingPassed = false
+                    liveDivergenceNote = "แท่งปัจจุบันสวนทางขาขึ้น (-${String.format("%.1f", liveAtrStretch)}x ATR)"
+                }
+                direction == TradeDirection.PUT && liveDelta > (atr * 1.4) -> {
+                    antiChasingPassed = false
+                    liveDivergenceNote = "แท่งปัจจุบันสวนทางขาลง (+${String.format("%.1f", liveAtrStretch)}x ATR)"
+                }
+            }
+
+            if (!antiChasingPassed) {
+                conf -= 12
+                prob -= 0.035
+                contradicting.add(0, liveDivergenceNote)
+            }
+        }
+
+        val finalConf = conf.coerceIn(10, 97)
+        val finalProb = prob.coerceIn(0.47, 0.76)
+        if (finalConf < strategy.minConfidence || !antiChasingPassed) {
+            direction = TradeDirection.NO_TRADE
+        }
+
+        val barStatusText = if (isClosedBarConfirmed) "แท่งปิดยืนยัน" else "แท่งกำลังวิ่ง"
+        val finalExplanation = when (direction) {
+            TradeDirection.CALL -> "${primarySignal.sourceLabel} ($barStatusText • $consensusSummary) แนะนำ CALL (P=${(finalProb * 100).toInt()}%)"
+            TradeDirection.PUT -> "${primarySignal.sourceLabel} ($barStatusText • $consensusSummary) แนะนำ PUT (P=${(finalProb * 100).toInt()}%)"
+            TradeDirection.NO_TRADE -> if (!antiChasingPassed) {
+                "NO TRADE: $liveDivergenceNote"
+            } else {
+                "${primarySignal.sourceLabel}: NO TRADE ($consensusSummary • Conf $finalConf%)"
+            }
+        }
+
+        return primarySignal.copy(
+            direction = direction,
+            calibratedProbability = finalProb,
+            confidenceScore = finalConf,
+            supportingEvidence = supporting.distinct().take(5),
+            contradictingEvidence = contradicting.distinct().take(4),
+            explanation = finalExplanation,
+            isClosedBarConfirmed = isClosedBarConfirmed,
+            liveBarDivergenceNote = liveDivergenceNote,
+            ensembleAgreeCount = agreeCount,
+            ensembleTotalModels = totalModels,
+            ensembleDirectionSummary = consensusSummary,
+            antiChasingPassed = antiChasingPassed
+        )
     }
 
     fun evaluate(
@@ -158,19 +333,31 @@ object LocalMlModelEngine {
         val lastPrice = candles.last().close.coerceAtLeast(1e-6)
         val prevClose = candles[candles.lastIndex - 1].close.coerceAtLeast(1e-6)
         val isCalibrated = calibrationState != null && calibrationState.sampleCount >= 8
+        val hasTrainedFeatureWeights = calibrationState != null &&
+            (isCalibrated || calibrationState.checkpointStatus in setOf("VALIDATED", "AUTO_ROLLED_BACK", "MANUAL_ROLLED_BACK")) &&
+            calibrationState.featureWeights.containsKey("ema_weight")
+
         val trendWeight = if (isCalibrated) (calibrationState?.featureWeights?.get("trend") ?: 1.0).coerceIn(0.65, 1.35) else 1.0
         val momWeight = if (isCalibrated) (calibrationState?.featureWeights?.get("momentum") ?: 1.0).coerceIn(0.70, 1.30) else 1.0
         val meanRevWeight = if (isCalibrated) (calibrationState?.featureWeights?.get("mean_reversion") ?: 1.0).coerceIn(0.65, 1.35) else 1.0
         val volWeight = if (isCalibrated) (calibrationState?.featureWeights?.get("volatility_damp") ?: 1.0).coerceIn(0.70, 1.15) else 1.0
 
-        // Standardized causal feature vector
-        val emaSpreadNorm = tanh(((snapshot.emaFast - snapshot.emaSlow) / lastPrice) * 650.0)
-        val rsiCentered = ((50.0 - snapshot.rsi) / 25.0).coerceIn(-1.4, 1.4) // positive = oversold bounce, negative = overbought
-        val rsiMomentum = ((snapshot.rsi - 50.0) / 25.0).coerceIn(-1.2, 1.2)
-        val macdNorm = tanh((snapshot.macdHistogram / (snapshot.atr.coerceAtLeast(1e-6))) * 1.8)
+        val wEma = if (hasTrainedFeatureWeights) (calibrationState?.featureWeights?.get("ema_weight") ?: 1.0).coerceIn(0.45, 1.55) else 1.0
+        val wMacd = if (hasTrainedFeatureWeights) (calibrationState?.featureWeights?.get("macd_weight") ?: 1.0).coerceIn(0.45, 1.55) else 1.0
+        val wRsi = if (hasTrainedFeatureWeights) (calibrationState?.featureWeights?.get("rsi_weight") ?: 0.85).coerceIn(0.40, 1.45) else 1.0
+        val wBb = if (hasTrainedFeatureWeights) (calibrationState?.featureWeights?.get("bb_weight") ?: 0.85).coerceIn(0.40, 1.45) else 1.0
+        val wAdx = if (hasTrainedFeatureWeights) (calibrationState?.featureWeights?.get("adx_weight") ?: 1.0).coerceIn(0.45, 1.55) else 1.0
+        val wVwap = if (hasTrainedFeatureWeights) (calibrationState?.featureWeights?.get("vwap_weight") ?: 0.85).coerceIn(0.40, 1.40) else 1.0
+        val wCandle = if (hasTrainedFeatureWeights) (calibrationState?.featureWeights?.get("candle_weight") ?: 0.75).coerceIn(0.40, 1.35) else 1.0
+
+        // Standardized causal feature vector weighted by on-device trained parameters
+        val emaSpreadNorm = tanh(((snapshot.emaFast - snapshot.emaSlow) / lastPrice) * 650.0) * wEma
+        val rsiCentered = (((50.0 - snapshot.rsi) / 25.0).coerceIn(-1.4, 1.4)) * wRsi
+        val rsiMomentum = (((snapshot.rsi - 50.0) / 25.0).coerceIn(-1.2, 1.2)) * wRsi
+        val macdNorm = tanh((snapshot.macdHistogram / (snapshot.atr.coerceAtLeast(1e-6))) * 1.8) * wMacd
         val bbWidth = (snapshot.bbUpper - snapshot.bbLower).coerceAtLeast(1e-6)
-        val bbZ = ((lastPrice - snapshot.bbMiddle) / (bbWidth * 0.5)).coerceIn(-1.8, 1.8)
-        val diSpreadNorm = ((snapshot.plusDi - snapshot.minusDi) / 40.0).coerceIn(-1.2, 1.2)
+        val bbZ = (((lastPrice - snapshot.bbMiddle) / (bbWidth * 0.5)).coerceIn(-1.8, 1.8)) * wBb
+        val diSpreadNorm = (((snapshot.plusDi - snapshot.minusDi) / 40.0).coerceIn(-1.2, 1.2)) * wAdx
         val adxBoost = (snapshot.adx / 35.0).coerceIn(0.3, 1.5)
         val stochBias = when {
             snapshot.stochasticK <= 24.0 && snapshot.stochasticK >= snapshot.stochasticD -> 0.85
@@ -178,16 +365,16 @@ object LocalMlModelEngine {
             else -> ((snapshot.stochasticK - snapshot.stochasticD) / 35.0).coerceIn(-0.6, 0.6)
         }
         val vwapBias = if (snapshot.vwapReliable && snapshot.vwap > 0.0) {
-            tanh(((lastPrice - snapshot.vwap) / snapshot.atr.coerceAtLeast(1e-6)) * 0.8)
+            tanh(((lastPrice - snapshot.vwap) / snapshot.atr.coerceAtLeast(1e-6)) * 0.8) * wVwap
         } else 0.0
-        val candleReturn = tanh(((lastPrice - prevClose) / snapshot.atr.coerceAtLeast(1e-6)) * 0.9)
+        val candleReturn = tanh(((lastPrice - prevClose) / snapshot.atr.coerceAtLeast(1e-6)) * 0.9) * wCandle
         val patternScore = when {
             snapshot.candlestickPattern.contains("Bullish") || snapshot.candlestickPattern.contains("Hammer") -> 0.75
             snapshot.candlestickPattern.contains("Bearish") || snapshot.candlestickPattern.contains("Shooting Star") -> -0.75
             else -> 0.0
         }
 
-        // Model-family specific scoring (produces distinct, meaningful model behavior & calibration)
+        // Model-family specific scoring
         val (logit, featureReasonsBull, featureReasonsBear) = when (modelSpec.modelId) {
             MODEL_XGB_ENSEMBLE -> {
                 val trendTerm = (emaSpreadNorm * 1.15 * adxBoost + diSpreadNorm * 0.85) * trendWeight
@@ -232,7 +419,6 @@ object LocalMlModelEngine {
                 )
             }
             else -> {
-                // Logistic Regression + Platt baseline
                 val raw = (emaSpreadNorm * 0.90 * trendWeight) +
                     (macdNorm * 0.80 * momWeight) +
                     (rsiCentered * 0.55 * meanRevWeight) +
@@ -271,6 +457,10 @@ object LocalMlModelEngine {
         if (isCalibrated) {
             supporting.add(
                 "On-Device Platt Calibrated (${calibrationState!!.sampleCount} ไม้ • Brier=${String.format("%.3f", calibrationState.brierScore)})"
+            )
+        } else if (hasTrainedFeatureWeights && calibrationState != null) {
+            supporting.add(
+                "Trained Feature Weights v${calibrationState.modelVersion} (Brier=${String.format("%.3f", calibrationState.brierScore)})"
             )
         }
         if (supporting.isEmpty()) {
@@ -320,10 +510,10 @@ object LocalMlModelEngine {
             riskAssessment = riskAssessment,
             explanation = explanation,
             expiresAtMillis = System.currentTimeMillis() + (strategy.expirySeconds * 1000L),
-            sourceLabel = if (isCalibrated) {
-                "${modelSpec.displayName} (Calibrated On-Device)"
-            } else {
-                "${modelSpec.displayName} (On-Device ML)"
+            sourceLabel = when {
+                isCalibrated -> "${modelSpec.displayName} (Calibrated On-Device)"
+                hasTrainedFeatureWeights -> "${modelSpec.displayName} (Trained On-Device)"
+                else -> "${modelSpec.displayName} (On-Device ML)"
             }
         )
     }

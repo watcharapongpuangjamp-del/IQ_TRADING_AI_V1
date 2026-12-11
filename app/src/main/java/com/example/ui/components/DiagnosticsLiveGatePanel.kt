@@ -44,8 +44,11 @@ import com.example.model.BiometricCapabilityStatus
 import com.example.model.BrokerDryRunReport
 import com.example.model.DiagnosticCheckStatus
 import com.example.model.ExecutionMode
+import com.example.model.ExecutionStage
 import com.example.model.LiveReadinessReport
 import com.example.model.RiskPolicy
+import com.example.model.RuntimeMonitorSnapshot
+import com.example.model.StreamTransportMode
 import com.example.model.SystemDiagnosticsReport
 import com.example.security.rememberBiometricAuthenticator
 import com.example.ui.theme.LocalTradingColors
@@ -64,7 +67,11 @@ fun DiagnosticsLiveGatePanel(
     isDryRunBusy: Boolean = false,
     onRunBrokerDryRun: () -> Unit = {},
     biometricCapability: BiometricCapabilityStatus = BiometricCapabilityStatus.UNAVAILABLE,
-    onAuthFeedback: (String) -> Unit = {}
+    onAuthFeedback: (String) -> Unit = {},
+    runtimeMonitor: RuntimeMonitorSnapshot? = null,
+    streamTransport: StreamTransportMode = StreamTransportMode.LOCAL_SIMULATION,
+    executionStage: ExecutionStage = ExecutionStage.IDLE,
+    onRefreshRuntimeMonitor: () -> Unit = {}
 ) {
     val tradingColors = LocalTradingColors.current
     val biometricAuth = rememberBiometricAuthenticator()
@@ -74,6 +81,16 @@ fun DiagnosticsLiveGatePanel(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (runtimeMonitor != null) {
+            LiveRuntimeMonitorCard(
+                snapshot = runtimeMonitor,
+                streamTransport = streamTransport,
+                executionStage = executionStage,
+                onRefreshMonitor = onRefreshRuntimeMonitor,
+                defaultExpanded = true
+            )
+        }
+
         // 1. 5-Step Live Readiness Gate Card
         Surface(
             color = tradingColors.surfaceElevated,

@@ -47,6 +47,8 @@ class LocalTradingRepository(
     fun todayDateKey(): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
+    fun dateKeyForTimestamp(millis: Long): String = dateKeyForMillis(millis)
+
     private fun dateKeyForMillis(millis: Long): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(millis))
 
@@ -104,6 +106,11 @@ class LocalTradingRepository(
 
     fun observeTrades(userId: String): Flow<List<TradeRecord>> =
         tradingDao.observeLocalTrades(userId).map { list -> list.map { it.toDomain() } }
+
+    suspend fun getAllTradesOnce(userId: String): List<TradeRecord> =
+        withContext(Dispatchers.IO) {
+            tradingDao.getAllTradesOnce(userId).map { it.toDomain() }
+        }
 
     fun observeTradesByRegime(userId: String, regime: String): Flow<List<TradeRecord>> =
         tradingDao.observeTradesByRegime(userId, regime).map { list -> list.map { it.toDomain() } }
@@ -481,55 +488,78 @@ class LocalTradingRepository(
             .filter { abs(it.netPnl) > 50_000.0 || it.peakDrawdown > 50_000.0 }
             .map { it.dateKey }
         val keysToRecompute = (touchedDateKeys + corruptedSummaryKeys).toSet()
-        if (keysToRecompute.isNotEmpty()) {
-            val refreshedTradesByDate = tradingDao.getAllTradesOnce(userId)
-                .groupBy { dateKeyForMillis(it.createdAtMillis) }
-            val existingByDate = existingSummaries.associateBy { it.dateKey }
-            for (dateKey in keysToRecompute) {
-                val daySettled = refreshedTradesByDate[dateKey].orEmpty()
-                    .filter { it.status == TradeStatus.WON.name || it.status == TradeStatus.LOST.name }
-                    .sortedBy { it.createdAtMillis }
-                val existing = existingByDate[dateKey]
-                var net = 0.0
-                var runningPeak = 0.0
-                var maxDd = 0.0
-                var wins = 0
-                var losses = 0
-                var streakLoss = 0
-                for (t in daySettled) {
-                    net = ((net + t.pnl) * 100.0).roundToLong() / 100.0
-                    if (t.status == TradeStatus.WON.name) {
-                        wins++
-                        streakLoss = 0
-                    } else {
-                        losses++
-                        streakLoss++
-                    }
-                    if (net > runningPeak) runningPeak = net
-                    val ddFromZero = if (net < 0.0) -net else 0.0
-                    val ddFromPeak = (runningPeak - net).coerceAtLeast(0.0)
-                    maxDd = maxOf(maxDd, ddFromZero, ddFromPeak)
-                }
-                val roundedDd = (maxDd * 100.0).roundToLong() / 100.0
-                tradingDao.upsertDailySummary(
-                    LocalDailySummaryEntity(
-                        summaryId = "${userId}_$dateKey",
-                        userId = userId,
-                        dateKey = dateKey,
-                        totalTrades = daySettled.size,
-                        wins = wins,
-                        losses = losses,
-                        netPnl = net,
-                        consecutiveLosses = streakLoss,
-                        peakDrawdown = roundedDd,
-                        createdAtMillis = existing?.createdAtMillis ?: now,
-                        updatedAtMillis = now
-                    )
-                )
-                repairedCount++
-            }
-        }
+        repairedCount += recomputeDailySummariesInternal(userId, keysToRecompute, now, existingSummaries)
         return repairedCount
+    }
+
+    suspend fun recomputeDailySummariesForDates(
+        userId: String,
+        dateKeys: Set<String>
+    ): Result<Int> = runLocalWrite {
+        if (dateKeys.isEmpty()) return@runLocalWrite 0
+        recomputeDailySummariesInternal(
+            userId = userId,
+            keysToRecompute = dateKeys,
+            now = System.currentTimeMillis(),
+            existingSummaries = tradingDao.getDailySummariesOnce(userId)
+        )
+    }
+
+    private suspend fun recomputeDailySummariesInternal(
+        userId: String,
+        keysToRecompute: Set<String>,
+        now: Long,
+        existingSummaries: List<LocalDailySummaryEntity>
+    ): Int {
+        if (keysToRecompute.isEmpty()) return 0
+        var updatedCount = 0
+        val refreshedTradesByDate = tradingDao.getAllTradesOnce(userId)
+            .groupBy { dateKeyForMillis(it.createdAtMillis) }
+        val existingByDate = existingSummaries.associateBy { it.dateKey }
+        for (dateKey in keysToRecompute) {
+            val daySettled = refreshedTradesByDate[dateKey].orEmpty()
+                .filter { it.status == TradeStatus.WON.name || it.status == TradeStatus.LOST.name }
+                .sortedBy { it.createdAtMillis }
+            val existing = existingByDate[dateKey]
+            var net = 0.0
+            var runningPeak = 0.0
+            var maxDd = 0.0
+            var wins = 0
+            var losses = 0
+            var streakLoss = 0
+            for (t in daySettled) {
+                net = ((net + t.pnl) * 100.0).roundToLong() / 100.0
+                if (t.status == TradeStatus.WON.name) {
+                    wins++
+                    streakLoss = 0
+                } else {
+                    losses++
+                    streakLoss++
+                }
+                if (net > runningPeak) runningPeak = net
+                val ddFromZero = if (net < 0.0) -net else 0.0
+                val ddFromPeak = (runningPeak - net).coerceAtLeast(0.0)
+                maxDd = maxOf(maxDd, ddFromZero, ddFromPeak)
+            }
+            val roundedDd = (maxDd * 100.0).roundToLong() / 100.0
+            tradingDao.upsertDailySummary(
+                LocalDailySummaryEntity(
+                    summaryId = "${userId}_$dateKey",
+                    userId = userId,
+                    dateKey = dateKey,
+                    totalTrades = daySettled.size,
+                    wins = wins,
+                    losses = losses,
+                    netPnl = net,
+                    consecutiveLosses = streakLoss,
+                    peakDrawdown = roundedDd,
+                    createdAtMillis = existing?.createdAtMillis ?: now,
+                    updatedAtMillis = now
+                )
+            )
+            updatedCount++
+        }
+        return updatedCount
     }
 
     private fun boundPnlToStake(rawPnl: Double, stake: Double): Double {
@@ -928,13 +958,30 @@ class LocalTradingRepository(
 
         internal fun LocalMlCalibrationEntity.toDomain(): LocalMlCalibrationState {
             val weights = mutableMapOf<String, Double>()
+            var modelVersion = 1
+            var datasetVersion = "v1_local"
+            var checkpointStatus = "INITIAL"
+            var rollbackAvailable = false
+            var previousCheckpointJson = ""
             runCatching {
                 val obj = JSONObject(featureWeightsJson.ifBlank { "{}" })
+                val meta = obj.optJSONObject("_meta")
+                if (meta != null) {
+                    modelVersion = meta.optInt("modelVersion", 1).coerceAtLeast(1)
+                    datasetVersion = meta.optString("datasetVersion", "v1_local").ifBlank { "v1_local" }
+                    checkpointStatus = meta.optString("checkpointStatus", "INITIAL").ifBlank { "INITIAL" }
+                    rollbackAvailable = meta.optBoolean("rollbackAvailable", false)
+                    previousCheckpointJson = meta.optString("previousCheckpointJson", "")
+                }
                 val keys = obj.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    val v = obj.optDouble(k, 1.0)
-                    if (!v.isNaN() && !v.isInfinite()) weights[k] = v
+                    if (k == "_meta") continue
+                    val raw = obj.opt(k)
+                    if (raw is Number) {
+                        val v = raw.toDouble()
+                        if (!v.isNaN() && !v.isInfinite()) weights[k] = v
+                    }
                 }
             }
             return LocalMlCalibrationState(
@@ -951,13 +998,32 @@ class LocalTradingRepository(
                 driftScore = driftScore,
                 driftNotes = driftNotes,
                 featureWeights = weights,
-                lastCalibratedAtMillis = lastCalibratedAtMillis
+                lastCalibratedAtMillis = lastCalibratedAtMillis,
+                modelVersion = modelVersion,
+                datasetVersion = datasetVersion,
+                checkpointStatus = checkpointStatus,
+                rollbackAvailable = rollbackAvailable,
+                previousCheckpointJson = previousCheckpointJson
             )
         }
 
         internal fun LocalMlCalibrationState.toEntity(): LocalMlCalibrationEntity {
             val obj = JSONObject()
-            featureWeights.forEach { (k, v) -> obj.put(k, v) }
+            featureWeights.forEach { (k, v) ->
+                if (k != "_meta" && !v.isNaN() && !v.isInfinite()) {
+                    obj.put(k, v)
+                }
+            }
+            val meta = JSONObject().apply {
+                put("modelVersion", modelVersion.coerceAtLeast(1))
+                put("datasetVersion", datasetVersion.ifBlank { "v1_local" })
+                put("checkpointStatus", checkpointStatus.ifBlank { "INITIAL" })
+                put("rollbackAvailable", rollbackAvailable)
+                if (previousCheckpointJson.isNotBlank()) {
+                    put("previousCheckpointJson", previousCheckpointJson)
+                }
+            }
+            obj.put("_meta", meta)
             return LocalMlCalibrationEntity(
                 modelId = modelId,
                 sampleCount = sampleCount,

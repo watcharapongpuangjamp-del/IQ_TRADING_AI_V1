@@ -73,6 +73,8 @@ import com.example.model.PracticeSessionState
 import com.example.model.ReplaySessionState
 import com.example.model.RiskPolicy
 import com.example.model.RiskValidationResult
+import com.example.model.RuntimeLogEntry
+import com.example.model.RuntimeMonitorSnapshot
 import com.example.model.SUPPORTED_INSTRUMENTS
 import com.example.model.SavedCredentialSummary
 import com.example.model.SecurityVaultPreferences
@@ -173,7 +175,8 @@ data class TerminalUiState(
             )
         )
     ),
-    val commandHistory: List<String> = emptyList()
+    val commandHistory: List<String> = emptyList(),
+    val runtimeMonitor: RuntimeMonitorSnapshot = RuntimeMonitorSnapshot()
 )
 
 class TradingViewModel(
@@ -198,7 +201,9 @@ class TradingViewModel(
         val direction: TradeDirection,
         val amount: Double,
         val entryPrice: Double,
-        val expiresAtSec: Long
+        val expiresAtSec: Long,
+        val activeId: Int = 0,
+        val timeframeSec: Int = 60
     )
 
     private val simEngine = MarketSimulationEngine()
@@ -397,6 +402,10 @@ class TradingViewModel(
     private var strategyEvalTickCounter = 0
     private var lastAutoBacktestKey: String = ""
     private var lastCalibratedSettledCount: Int = -1
+    private var streamTickCounter: Long = 0L
+    private var lastTickRecordedAtMs: Long = 0L
+    private var lastAnalysisDurationMs: Long = 0L
+    private val runtimeEventBuffer = ArrayDeque<RuntimeLogEntry>()
 
     init {
         networkMonitor?.let { monitor ->
@@ -414,10 +423,15 @@ class TradingViewModel(
         }
         viewModelScope.launch {
             localRepository.ensureUserBootstrap(currentUserId, userDisplayName, userEmail)
-                .onFailure { _snackbarMessage.value = "เตรียมฐานข้อมูล SQLite เริ่มต้นไม่สำเร็จ: ${it.localizedMessage}" }
+                .onSuccess { recordRuntimeEvent("BOOT", "Room SQLite initialized for user stream") }
+                .onFailure {
+                    recordRuntimeEvent("BOOT", "Room SQLite bootstrap error: ${it.localizedMessage}", isAlert = true)
+                    _snackbarMessage.value = "เตรียมฐานข้อมูล SQLite เริ่มต้นไม่สำเร็จ: ${it.localizedMessage}"
+                }
             val repairedCount = localRepository.sanitizeCorruptedPnlRecords(currentUserId).getOrDefault(0)
             if (repairedCount > 0) {
                 Log.i(TAG, "Auto-repaired $repairedCount corrupted P&L / ledger / daily summary records")
+                recordRuntimeEvent("CLEANUP", "Repaired $repairedCount corrupted P&L/ledger records", isAlert = true)
                 refreshAutoTradeGuardState()
             }
             localRepository.cancelStaleOpenTrades(
@@ -800,6 +814,8 @@ class TradingViewModel(
                                     (pendingIqTrades.isNotEmpty() || _terminalState.value.unresolvedOrdersCount > 0)
                                 ) {
                                     reconcileUnresolvedIqOrdersInternal(autoTrigger = true)
+                                } else if (iqLoopCycle % 15 == 2) {
+                                    verifyRecentIqTradesAgainstBroker(lookbackHours = 4L, silentIfUnchanged = true)
                                 }
                             }
                             maybeRunAutoTradeCycle()
@@ -1109,13 +1125,25 @@ class TradingViewModel(
             allowUnknownAndDriftInPractice = (mode == ExecutionMode.SIMULATION)
         )
 
-        _terminalState.update { it.copy(autoTradeGuard = guardDecision.guardState) }
+        _terminalState.update {
+            it.copy(
+                autoTradeGuard = guardDecision.guardState,
+                runtimeMonitor = buildRuntimeMonitorSnapshot(
+                    currentState = it,
+                    lastAutoReason = guardDecision.guardState.reason
+                )
+            )
+        }
 
         val latestCandleTs = term.candles.lastOrNull()?.timestampMillis ?: 0L
-        if (guardDecision.shouldExecute && (latestCandleTs > lastAutoTradeCandleTs || autoCycleCounter % 5 == 0)) {
+        if (guardDecision.shouldExecute && latestCandleTs > lastAutoTradeCandleTs) {
             lastAutoTradeCandleTs = latestCandleTs
             lastAutoOrderAtMillis = now
             todayAutoTradesCount += 1
+            recordRuntimeEvent(
+                source = "AUTO",
+                message = "Triggered ${term.signalAnalysis?.direction?.name ?: "SIGNAL"} on ${term.selectedInstrument} ($${format2(guardDecision.guardState.recommendedStake)})"
+            )
             runTradePipeline(
                 forcedDirection = null,
                 isAuto = true,
@@ -1139,8 +1167,23 @@ class TradingViewModel(
         transport: StreamTransportMode,
         remoteIntel: MarketIntelligenceResponseDto?
     ) {
+        val analysisStartNs = System.nanoTime()
+        val nowTickMs = System.currentTimeMillis()
+        val prevTickMs = lastTickRecordedAtMs
+        lastTickRecordedAtMs = nowTickMs
+        streamTickCounter += 1L
+        val tickIntervalMs = if (prevTickMs > 0L) (nowTickMs - prevTickMs).coerceAtLeast(0L) else 0L
         val baseStrategy = effectiveActiveStrategy()
+        val isClosedBarConfirmed = candles.size >= 26
+        val confirmedCandles = if (isClosedBarConfirmed) candles.dropLast(1) else candles
+        val liveFormingCandle = if (isClosedBarConfirmed) candles.lastOrNull() else null
+
         val localSnapshot = TechnicalAnalysisEngine.analyze(candles, baseStrategy)
+        val confirmedLocalSnapshot = if (isClosedBarConfirmed) {
+            TechnicalAnalysisEngine.analyze(confirmedCandles, baseStrategy)
+        } else {
+            localSnapshot
+        }
         val remoteSnap = remoteIntel?.signal?.technical_snapshot
         val snapshot = if (remoteSnap != null) {
             localSnapshot.copy(
@@ -1156,6 +1199,20 @@ class TradingViewModel(
         } else {
             localSnapshot
         }
+        val confirmedSnapshot = if (remoteSnap != null) {
+            confirmedLocalSnapshot.copy(
+                adx = if (remoteSnap.adx > 0.0) remoteSnap.adx else confirmedLocalSnapshot.adx,
+                plusDi = if (remoteSnap.plus_di > 0.0) remoteSnap.plus_di else confirmedLocalSnapshot.plusDi,
+                minusDi = if (remoteSnap.minus_di > 0.0) remoteSnap.minus_di else confirmedLocalSnapshot.minusDi,
+                stochasticK = remoteSnap.stochastic_k.takeIf { it in 0.0..100.0 } ?: confirmedLocalSnapshot.stochasticK,
+                stochasticD = remoteSnap.stochastic_d.takeIf { it in 0.0..100.0 } ?: confirmedLocalSnapshot.stochasticD,
+                vwap = if (remoteSnap.vwap > 0.0) remoteSnap.vwap else confirmedLocalSnapshot.vwap,
+                vwapReliable = remoteSnap.vwap_reliable || confirmedLocalSnapshot.vwapReliable,
+                regime = MarketRegime.safeValueOf(remoteSnap.regime)
+            )
+        } else {
+            confirmedLocalSnapshot
+        }
 
         val allTrades = currentTrades()
         val settledCount = allTrades.count {
@@ -1163,22 +1220,24 @@ class TradingViewModel(
         }
         strategyEvalTickCounter++
 
+        val activeInstrument = _terminalState.value.selectedInstrument
         val currentReport = _terminalState.value.strategyReport
         val shouldReEvaluateStrategy = currentReport == null ||
             transport == StreamTransportMode.LOCAL_SIMULATION ||
-            snapshot.regime != lastEvaluatedRegime ||
+            confirmedSnapshot.regime != lastEvaluatedRegime ||
             settledCount != lastEvaluatedSettledCount ||
             strategyEvalTickCounter % 5 == 0
 
         val updatedReport = if (shouldReEvaluateStrategy) {
-            lastEvaluatedRegime = snapshot.regime
+            lastEvaluatedRegime = confirmedSnapshot.regime
             lastEvaluatedSettledCount = settledCount
             LocalStrategySelectorEngine.evaluate(
-                candles = candles,
-                currentRegime = snapshot.regime,
+                candles = confirmedCandles,
+                currentRegime = confirmedSnapshot.regime,
                 settledTrades = allTrades,
                 autoSelect = _terminalState.value.autoSelectStrategy,
-                pinnedStrategyId = _terminalState.value.pinnedStrategyId
+                pinnedStrategyId = _terminalState.value.pinnedStrategyId,
+                instrument = activeInstrument
             )
         } else {
             currentReport
@@ -1192,7 +1251,7 @@ class TradingViewModel(
             updatedReport.autoSelected &&
             updatedReport.selectedStrategyId != currentReport.selectedStrategyId
         ) {
-            "AI สลับกลยุทธ์อัตโนมัติ: '${currentReport.selectedStrategyName}' → '${updatedReport.selectedStrategyName}' (${snapshot.regime.labelTh} • Bayes EV ${String.format("%+.3f", selectedModule?.bayesianExpectedValue ?: 0.0)})"
+            "AI สลับกลยุทธ์อัตโนมัติ: '${currentReport.selectedStrategyName}' → '${updatedReport.selectedStrategyName}' (${confirmedSnapshot.regime.labelTh} • Bayes EV ${String.format("%+.3f", selectedModule?.bayesianExpectedValue ?: 0.0)})"
         } else {
             _terminalState.value.lastStrategySwitchNotice
         }
@@ -1200,12 +1259,14 @@ class TradingViewModel(
         val activeSelectedId = selectedMlModelId.value
         val activeCatalogModel = selectableMlModels.value.firstOrNull { it.modelId == activeSelectedId }
         val activeCalibration = mlCalibrations.value.firstOrNull { it.modelId == activeSelectedId }
-        val localMlSignal = LocalMlModelEngine.evaluate(
-            candles = candles,
-            snapshot = snapshot,
+        val localMlSignal = LocalMlModelEngine.evaluateWithEnsemble(
+            confirmedCandles = confirmedCandles,
+            confirmedSnapshot = confirmedSnapshot,
             strategy = resolvedStrategy,
             selectedModelId = activeSelectedId,
-            calibrationState = activeCalibration
+            calibrations = mlCalibrations.value,
+            liveFormingCandle = liveFormingCandle,
+            isClosedBarConfirmed = isClosedBarConfirmed
         )
         val baseSignal = if (activeCatalogModel?.origin == MlModelOrigin.FASTAPI_BACKEND && remoteIntel?.signal != null) {
             remoteIntel.signal.toDomain("${activeCatalogModel.displayName} (FastAPI ML)")
@@ -1213,12 +1274,12 @@ class TradingViewModel(
             localMlSignal
         }
         val mtfReport = remoteIntel?.mtf_report?.toDomain()
-            ?: MultiTimeframeLocalEngine.evaluateLocalMtf(_terminalState.value.selectedInstrument, candles, resolvedStrategy)
+            ?: MultiTimeframeLocalEngine.evaluateLocalMtf(activeInstrument, confirmedCandles, resolvedStrategy)
         val dataQuality = remoteIntel?.data_quality?.toDomain()
             ?: MultiTimeframeLocalEngine.inspectDataQuality(candles)
 
         val signal = LocalStrategySelectorEngine.fuseStrategyAndMlSignal(
-            candles = candles,
+            candles = confirmedCandles,
             strategy = resolvedStrategy,
             mlSignal = baseSignal,
             selectedModule = selectedModule,
@@ -1297,8 +1358,18 @@ class TradingViewModel(
             allowUnknownAndDriftInPractice = (mode == ExecutionMode.SIMULATION)
         )
 
+        lastAnalysisDurationMs = ((System.nanoTime() - analysisStartNs) / 1_000_000L).coerceAtLeast(1L)
+        if (switchNotice != _terminalState.value.lastStrategySwitchNotice && !switchNotice.isNullOrBlank()) {
+            recordRuntimeEvent("STRATEGY", switchNotice)
+        } else if (streamTickCounter == 1L || streamTickCounter % 20L == 0L) {
+            recordRuntimeEvent(
+                source = "STREAM",
+                message = "${transport.label} • ${candles.size} bars • ${signal.direction.name} (${(signal.calibratedProbability * 100).toInt()}%) • ${lastAnalysisDurationMs}ms"
+            )
+        }
+
         _terminalState.update {
-            it.copy(
+            val nextState = it.copy(
                 candles = candles,
                 technicalSnapshot = snapshot,
                 signalAnalysis = signal,
@@ -1312,6 +1383,13 @@ class TradingViewModel(
                 activeModelDriftStatus = activeCalibration?.driftStatus ?: it.activeModelDriftStatus,
                 activeModelDriftScore = activeCalibration?.driftScore ?: it.activeModelDriftScore,
                 activeModelDriftNotes = activeCalibration?.driftNotes ?: it.activeModelDriftNotes
+            )
+            nextState.copy(
+                runtimeMonitor = buildRuntimeMonitorSnapshot(
+                    currentState = nextState,
+                    tickIntervalMs = tickIntervalMs,
+                    heartbeatMillis = nowTickMs
+                )
             )
         }
     }
@@ -1740,7 +1818,9 @@ class TradingViewModel(
                     direction = directionToUse,
                     amount = strategy.tradeAmount,
                     entryPrice = ack.entryPrice,
-                    expiresAtSec = ack.expiresAtSec
+                    expiresAtSec = ack.expiresAtSec,
+                    activeId = ack.activeId,
+                    timeframeSec = strategy.expirySeconds.coerceAtLeast(30)
                 )
                 pendingIqTrades[iqTradeId] = meta
                 _terminalState.update {
@@ -2366,9 +2446,18 @@ class TradingViewModel(
         }
         refreshAutoTradeGuardState()
 
+        val verifiedCorrections = verifyRecentIqTradesAgainstBroker(
+            lookbackHours = 48L,
+            silentIfUnchanged = true
+        )
+
         val totalSettled = settledCount + ledgerSummary.settledCount
-        if (totalSettled > 0) {
+        if (totalSettled > 0 && verifiedCorrections > 0) {
+            _snackbarMessage.value = "ปิดบัญชี IQ Option $totalSettled รายการ และซิงค์ผลตรงกับโบรคเกอร์อีก $verifiedCorrections รายการ"
+        } else if (totalSettled > 0) {
             _snackbarMessage.value = "ตรวจสอบและปิดบัญชี IQ Option Practice แล้ว $totalSettled รายการ"
+        } else if (verifiedCorrections > 0) {
+            _snackbarMessage.value = "ซิงค์ผลเทรดตรงกับ IQ Option จริงแล้ว $verifiedCorrections รายการ"
         } else if (!autoTrigger) {
             _snackbarMessage.value = when {
                 staleCleared > 0 -> "ปลดล็อกและเคลียร์ออเดอร์ค้างแล้ว $staleCleared รายการ"
@@ -2376,6 +2465,122 @@ class TradingViewModel(
                 else -> "ไม่พบออเดอร์ IQ Option Practice ที่ค้างอยู่"
             }
         }
+    }
+
+    private fun extractBrokerOrderId(
+        trade: TradeRecord,
+        ledgerEntry: LocalOrderLedgerEntry?
+    ): String? {
+        ledgerEntry?.brokerOrderId?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+        if (trade.id.startsWith("iq_")) {
+            val suffix = trade.id.removePrefix("iq_").trim()
+            if (suffix.isNotEmpty() && suffix.all { it.isDigit() }) return suffix
+        }
+        return Regex("\\[IQ Practice #(\\d+)").find(trade.explanation)?.groupValues?.getOrNull(1)
+    }
+
+    private suspend fun verifyRecentIqTradesAgainstBroker(
+        lookbackHours: Long = 48L,
+        silentIfUnchanged: Boolean = true
+    ): Int {
+        if (!iqOptionClient.isConnected || iqOptionClient.practiceBalanceId == null) return 0
+        val cutoffMillis = System.currentTimeMillis() - lookbackHours * 3_600_000L
+        val allTrades = localRepository.getAllTradesOnce(currentUserId)
+        val ledgerById = localRepository.getOrderLedgerOnce(currentUserId).associateBy { it.orderId }
+
+        val candidateTrades = allTrades
+            .asSequence()
+            .filter { it.createdAtMillis >= cutoffMillis }
+            .filter { ExecutionMode.safeValueOf(it.mode) == ExecutionMode.SIMULATION }
+            .filter {
+                val st = TradeStatus.safeValueOf(it.status)
+                st == TradeStatus.WON || st == TradeStatus.LOST
+            }
+            .mapNotNull { trade ->
+                val ledger = ledgerById[trade.id]
+                val brokerId = extractBrokerOrderId(trade, ledger)
+                if (brokerId.isNullOrBlank()) null else Triple(trade, ledger, brokerId)
+            }
+            .sortedByDescending { (trade, _, _) -> trade.createdAtMillis }
+            .take(30)
+            .toList()
+
+        if (candidateTrades.isEmpty()) return 0
+
+        val batchTargets = candidateTrades.map { (trade, _, brokerId) ->
+            Triple(brokerId, trade.amount, trade.entryPrice)
+        }
+        val brokerMap = runCatching {
+            iqOptionClient.fetchRecentClosedSettlementBatch(batchTargets)
+        }.getOrDefault(emptyMap())
+        if (brokerMap.isEmpty()) return 0
+
+        var correctedCount = 0
+        val touchedDates = linkedSetOf<String>()
+        for ((trade, ledger, brokerId) in candidateTrades) {
+            val settled = brokerMap[brokerId] ?: continue
+            val expectedStatus = if (settled.won || settled.isDraw) TradeStatus.WON else TradeStatus.LOST
+            val expectedPnl = IqOptionProtocolCodec.normalizeSignedBrokerPnl(settled.pnl, trade.amount)
+            val currentStatus = TradeStatus.safeValueOf(trade.status)
+            val outcomeMismatch = currentStatus != expectedStatus || abs(trade.pnl - expectedPnl) > 0.05
+            val exitMismatch = settled.exitPrice > 0.0 && (trade.exitPrice <= 0.0 || abs(trade.exitPrice - settled.exitPrice) > 1e-6)
+            val ledgerNeedsFix = ledger != null && (
+                ledger.lifecycleState != OrderLifecycleState.SETTLED ||
+                    abs(ledger.pnl - expectedPnl) > 0.05 ||
+                    !ledger.lastError.isNullOrBlank()
+                )
+
+            if (outcomeMismatch || exitMismatch) {
+                val safeExit = if (settled.exitPrice > 0.0) settled.exitPrice else trade.exitPrice
+                localRepository.settleTrade(
+                    tradeId = trade.id,
+                    exitPrice = safeExit,
+                    status = expectedStatus,
+                    pnl = expectedPnl
+                )
+                touchedDates.add(localRepository.dateKeyForTimestamp(trade.createdAtMillis))
+            }
+            if (ledger != null && (outcomeMismatch || exitMismatch || ledgerNeedsFix)) {
+                val safeExit = if (settled.exitPrice > 0.0) settled.exitPrice else ledger.exitPrice
+                orderReconciliationCoordinator.transitionOrderState(
+                    orderId = ledger.orderId,
+                    state = OrderLifecycleState.SETTLED,
+                    exitPrice = safeExit,
+                    pnl = expectedPnl,
+                    lastError = null
+                )
+            }
+            if (outcomeMismatch) {
+                correctedCount++
+            }
+        }
+
+        if (touchedDates.isNotEmpty()) {
+            localRepository.recomputeDailySummariesForDates(currentUserId, touchedDates)
+            val balInfo = iqOptionClient.refreshPracticeBalance().getOrNull()
+            if (balInfo != null) {
+                localRepository.updateUserBalanceAndMode(
+                    userId = currentUserId,
+                    newBalance = balInfo.amount,
+                    mode = ExecutionMode.SIMULATION,
+                    markSavedTimestamp = true
+                )
+                _livePracticeSession.update { s ->
+                    s?.copy(
+                        practiceBalance = balInfo.amount,
+                        statusDetail = "ซิงค์ผลตรงกับ IQ Option Practice แล้ว (ยอดคงเหลือ $${format2(balInfo.amount)})"
+                    )
+                }
+            }
+            refreshAutoTradeGuardState()
+            if (correctedCount > 0) {
+                recordRuntimeEvent("SYNC", "Reconciled $correctedCount settled IQ Option trades with broker history")
+                if (!silentIfUnchanged) {
+                    _snackbarMessage.value = "ซิงค์ผลเทรดตรงกับ IQ Option จริงแล้ว $correctedCount รายการ"
+                }
+            }
+        }
+        return correctedCount
     }
 
     private suspend fun watchIqOptionSettlement(meta: PendingIqTradeMeta) {
@@ -2415,9 +2620,9 @@ class TradingViewModel(
             }
         }
 
-        // Poll post-expiry across multi-channel IQ Option APIs (6 attempts * 3s = 18s grace window)
+        // Poll post-expiry across multi-channel IQ Option APIs (10 attempts * 3s = 30s grace window)
         var reconnectAttempted = false
-        for (attempt in 1..6) {
+        for (attempt in 1..10) {
             if (!pendingIqTrades.containsKey(meta.localTradeId)) return
             for (secWait in 3 downTo 1) {
                 updateWatch(secWait.toLong(), SettlementWatchPhase.POLLING_BROKER, attempt)
@@ -2440,20 +2645,39 @@ class TradingViewModel(
             }
         }
 
-        // Fallback: settle expired Practice order from verified market candle price so orders never stay stuck UNKNOWN
+        // Fallback: settle expired Practice order from verified market candle closing at exact expiry time
         if (pendingIqTrades.containsKey(meta.localTradeId)) {
-            updateWatch(0L, SettlementWatchPhase.CANDLE_FALLBACK, 6)
+            updateWatch(0L, SettlementWatchPhase.CANDLE_FALLBACK, 10)
             val baseInst = meta.instrument.substringBefore(" (").trim()
             val tf = _terminalState.value.selectedTimeframe
-            val liveCandles = if (_terminalState.value.selectedInstrument == baseInst && _terminalState.value.candles.isNotEmpty()) {
-                _terminalState.value.candles
+            val targetTfSec = meta.timeframeSec.coerceAtLeast(30)
+            val fetchedLive = if (iqOptionClient.isConnected) {
+                if (meta.activeId > 0) {
+                    iqOptionClient.fetchCandlesForActiveId(meta.activeId, targetTfSec, 30).getOrNull()
+                } else {
+                    iqOptionClient.fetchCandles(baseInst, targetTfSec, 30).getOrNull()
+                }
             } else {
-                iqOptionClient.fetchCandles(baseInst, tf.defaultExpirySec, 60).getOrNull()
-                    ?: localRepository.getCachedCandlesOnce(baseInst, tf.code, 60).takeIf { it.isNotEmpty() }
-                    ?: _terminalState.value.candles
+                null
             }
-            val exitCandle = liveCandles.firstOrNull { it.timestampMillis >= meta.expiresAtSec * 1000L }
-                ?: liveCandles.lastOrNull()
+            // One final check against broker in case push/history landed during candle fetch
+            val lateBrokerSettlement = iqOptionClient.queryPersistedOrderSettlement(
+                meta.brokerOrderId,
+                meta.amount,
+                meta.entryPrice
+            ).getOrNull()
+            if (lateBrokerSettlement != null) {
+                settleIqOptionTrade(meta, lateBrokerSettlement)
+                return
+            }
+
+            val liveCandles = fetchedLive?.takeIf { it.isNotEmpty() }
+                ?: localRepository.getCachedCandlesOnce(baseInst, tf.code, 60).takeIf { it.isNotEmpty() }
+                ?: if (_terminalState.value.selectedInstrument == baseInst) _terminalState.value.candles else emptyList()
+            val exitCandle = OrderReconciliationCoordinator.findExpiryClosingCandle(
+                candles = liveCandles,
+                expiresAtMillis = meta.expiresAtSec * 1000L
+            )
             if (exitCandle != null) {
                 val exitPrice = exitCandle.close
                 val isDraw = abs(exitPrice - meta.entryPrice) < 1e-9
@@ -2555,6 +2779,12 @@ class TradingViewModel(
                 "Practice Balance: $${format2(refreshedBal)}"
             )
         )
+        if (fromCandleFallback) {
+            viewModelScope.launch {
+                delay(8_000L)
+                verifyRecentIqTradesAgainstBroker(lookbackHours = 2L, silentIfUnchanged = false)
+            }
+        }
     }
 
     private fun refreshAutoTradeGuardState(policyOverride: RiskPolicy? = null) {
@@ -2640,7 +2870,8 @@ class TradingViewModel(
                 currentRegime = state.technicalSnapshot?.regime ?: MarketRegime.SIDEWAYS,
                 settledTrades = currentTrades(),
                 autoSelect = state.autoSelectStrategy,
-                pinnedStrategyId = state.pinnedStrategyId
+                pinnedStrategyId = state.pinnedStrategyId,
+                instrument = state.selectedInstrument
             )
 
             _terminalState.update {
@@ -2684,7 +2915,8 @@ class TradingViewModel(
                 currentRegime = state.technicalSnapshot?.regime ?: MarketRegime.SIDEWAYS,
                 settledTrades = currentTrades(),
                 autoSelect = autoSelect,
-                pinnedStrategyId = if (autoSelect) null else strategyId
+                pinnedStrategyId = if (autoSelect) null else strategyId,
+                instrument = state.selectedInstrument
             )
 
             _terminalState.update {
@@ -3995,8 +4227,12 @@ class TradingViewModel(
     }
 
     private fun finishPipeline(stage: ExecutionStage, message: String) {
+        val isWarn = message.contains("ไม่สำเร็จ") || message.contains("ปฏิเสธ") ||
+            message.contains("ผิดพลาด") || message.contains("ระงับ")
+        recordRuntimeEvent("PIPELINE", message, isAlert = isWarn)
         _terminalState.update {
-            it.copy(executionStage = stage, isOrderInFlight = false, lastOrderFeedback = message)
+            val next = it.copy(executionStage = stage, isOrderInFlight = false, lastOrderFeedback = message)
+            next.copy(runtimeMonitor = buildRuntimeMonitorSnapshot(currentState = next))
         }
         _snackbarMessage.value = message
     }
@@ -4436,7 +4672,8 @@ class TradingViewModel(
                         currentRegime = term.technicalSnapshot?.regime ?: MarketRegime.SIDEWAYS,
                         settledTrades = currentTrades(),
                         autoSelect = term.autoSelectStrategy,
-                        pinnedStrategyId = term.pinnedStrategyId
+                        pinnedStrategyId = term.pinnedStrategyId,
+                        instrument = term.selectedInstrument
                     )
                     if (arg.isNullOrBlank() || arg.equals("list", ignoreCase = true)) {
                         val lines = listOf(
@@ -4710,11 +4947,54 @@ class TradingViewModel(
         }
     }
 
+    fun trainOnDeviceMlModels(showToast: Boolean = true) {
+        calibrateOnDeviceMlModels(showToast)
+    }
+
     fun calibrateOnDeviceMlModels(showToast: Boolean = true) {
         viewModelScope.launch {
             _isMlBusy.value = true
-            recalibrateOnDeviceMlInternal(currentTrades(), _terminalState.value.candles, showToast = showToast)
-            _isMlBusy.value = false
+            try {
+                recalibrateOnDeviceMlInternal(currentTrades(), _terminalState.value.candles, showToast = showToast)
+            } finally {
+                _isMlBusy.value = false
+            }
+        }
+    }
+
+    fun rollbackOnDeviceMlCalibration(modelId: String = selectedMlModelId.value) {
+        viewModelScope.launch {
+            _isMlBusy.value = true
+            try {
+                val targetId = modelId.trim().ifBlank { selectedMlModelId.value }
+                val existing = localRepository.getMlCalibrationStatesOnce().firstOrNull { it.modelId == targetId }
+                if (existing == null) {
+                    _snackbarMessage.value = "ไม่พบ Checkpoint สำหรับโมเดล $targetId"
+                    return@launch
+                }
+                val restored = LocalMlCalibrationEngine.rollbackToPreviousCheckpoint(existing)
+                if (restored == null) {
+                    _snackbarMessage.value = "ยังไม่มี Checkpoint เวอร์ชันก่อนหน้าสำหรับ Rollback"
+                    return@launch
+                }
+                localRepository.saveMlCalibrationState(restored)
+                if (targetId == selectedMlModelId.value) {
+                    _terminalState.update {
+                        it.copy(
+                            activeModelDriftStatus = restored.driftStatus,
+                            activeModelDriftScore = restored.driftScore,
+                            activeModelDriftNotes = restored.driftNotes
+                        )
+                    }
+                }
+                val currentCandles = _terminalState.value.candles
+                if (currentCandles.size >= 25) {
+                    applyAnalysis(currentCandles, _terminalState.value.streamTransport, null)
+                }
+                _snackbarMessage.value = restored.driftNotes
+            } finally {
+                _isMlBusy.value = false
+            }
         }
     }
 
@@ -4723,12 +5003,24 @@ class TradingViewModel(
         candles: List<Candle>,
         showToast: Boolean
     ) {
+        val term = _terminalState.value
+        val baseInst = term.selectedInstrument.substringBefore(" (").trim()
+        val cachedRoom = localRepository.getCachedCandlesOnce(baseInst, term.selectedTimeframe.code, 300)
+        val mergedCandles = (cachedRoom + candles)
+            .associateBy { it.timestampMillis }
+            .values
+            .sortedBy { it.timestampMillis }
+        val existingByModel = localRepository.getMlCalibrationStatesOnce().associateBy { it.modelId }
+        val strategyCfg = effectiveActiveStrategy()
+
         for (model in LocalMlModelEngine.BUILTIN_MODELS) {
-            val state = LocalMlCalibrationEngine.calibrateFromSettledTrades(
+            val state = LocalMlCalibrationEngine.trainAndValidateOnDevice(
                 modelId = model.modelId,
+                candles = mergedCandles,
                 settledTrades = trades,
-                candles = candles,
-                baselineWinRate = model.accuracy.coerceIn(0.50, 0.72)
+                previousState = existingByModel[model.modelId],
+                baselineWinRate = model.accuracy.coerceIn(0.50, 0.72),
+                strategyConfig = strategyCfg
             )
             localRepository.saveMlCalibrationState(state)
         }
@@ -4746,7 +5038,66 @@ class TradingViewModel(
                 _snackbarMessage.value = activeState.driftNotes
             }
         } else if (showToast) {
-            _snackbarMessage.value = "คาลิเบรต On-Device ML บนฐานข้อมูล SQLite สำเร็จ"
+            _snackbarMessage.value = "เทรนและคาลิเบรต On-Device ML บนฐานข้อมูล SQLite สำเร็จ"
+        }
+        if (candles.size >= 25) {
+            applyAnalysis(candles, term.streamTransport, null)
+        }
+    }
+
+    private fun recordRuntimeEvent(source: String, message: String, isAlert: Boolean = false) {
+        val cleanMsg = SecretRedactor.redact(message).ifBlank { return }
+        synchronized(runtimeEventBuffer) {
+            runtimeEventBuffer.addLast(
+                RuntimeLogEntry(
+                    timestampMillis = System.currentTimeMillis(),
+                    source = source,
+                    message = cleanMsg,
+                    isAlert = isAlert
+                )
+            )
+            while (runtimeEventBuffer.size > 12) {
+                runtimeEventBuffer.removeFirst()
+            }
+        }
+    }
+
+    private fun buildRuntimeMonitorSnapshot(
+        currentState: TerminalUiState,
+        tickIntervalMs: Long = currentState.runtimeMonitor.lastTickIntervalMs,
+        heartbeatMillis: Long = currentState.runtimeMonitor.lastHeartbeatMillis,
+        lastAutoReason: String = currentState.autoTradeGuard.reason
+    ): RuntimeMonitorSnapshot {
+        val runtime = Runtime.getRuntime()
+        val usedMb = ((runtime.totalMemory() - runtime.freeMemory()).coerceAtLeast(0L) / (1024L * 1024L)).toInt()
+        val maxMb = (runtime.maxMemory().coerceAtLeast(1L) / (1024L * 1024L)).toInt()
+        val dbOk = profileState.value !is LocalUiState.Error && tradesState.value !is LocalUiState.Error
+        val eventsSnapshot = synchronized(runtimeEventBuffer) { runtimeEventBuffer.toList() }
+        return RuntimeMonitorSnapshot(
+            lastHeartbeatMillis = if (heartbeatMillis > 0L) heartbeatMillis else currentState.runtimeMonitor.lastHeartbeatMillis,
+            streamTickCount = streamTickCounter,
+            lastTickIntervalMs = tickIntervalMs,
+            analysisDurationMs = lastAnalysisDurationMs,
+            candlesBufferedCount = currentState.candles.size,
+            autoTradeCycleCount = autoCycleCounter,
+            lastAutoDecisionReason = lastAutoReason,
+            executionStageLabel = "${currentState.executionStage.stepNumber}/11 ${currentState.executionStage.name}",
+            openPendingOrdersCount = currentState.unresolvedOrdersCount,
+            jvmHeapUsedMb = usedMb,
+            jvmHeapMaxMb = maxMb,
+            roomDatabaseHealthy = dbOk,
+            recentEvents = eventsSnapshot
+        )
+    }
+
+    fun refreshRuntimeMonitorSnapshot(showToast: Boolean = false) {
+        recordRuntimeEvent("MONITOR", "Manual runtime snapshot • Heap & Room SQLite checked")
+        _terminalState.update { state ->
+            state.copy(runtimeMonitor = buildRuntimeMonitorSnapshot(currentState = state))
+        }
+        if (showToast) {
+            val mon = _terminalState.value.runtimeMonitor
+            _snackbarMessage.value = "Runtime OK • Ticks #${mon.streamTickCount} • AI ${mon.analysisDurationMs}ms • RAM ${mon.jvmHeapUsedMb}/${mon.jvmHeapMaxMb}MB"
         }
     }
 

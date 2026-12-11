@@ -92,6 +92,8 @@ fun StrategyRiskScreen(
     onSelectMlModel: (String) -> Unit = {},
     mlCalibrations: List<LocalMlCalibrationState> = emptyList(),
     onCalibrateLocalMl: () -> Unit = {},
+    onTrainLocalMl: () -> Unit = onCalibrateLocalMl,
+    onRollbackLocalMl: (String) -> Unit = {},
     autoBacktestGate: AutoBacktestGateStatus? = null,
     iqOptionConnected: Boolean = false,
     onRunCustomBacktest: (
@@ -532,7 +534,9 @@ fun StrategyRiskScreen(
                         selectedMlModelId = selectedMlModelId,
                         onSelectMlModel = onSelectMlModel,
                         mlCalibrations = mlCalibrations,
-                        onCalibrateLocalMl = onCalibrateLocalMl
+                        onCalibrateLocalMl = onCalibrateLocalMl,
+                        onTrainLocalMl = onTrainLocalMl,
+                        onRollbackLocalMl = onRollbackLocalMl
                     )
                 }
             } else {
@@ -830,8 +834,13 @@ private fun StrategyModuleCard(
                     style = MaterialTheme.typography.labelSmall,
                     color = tradingColors.cyan
                 )
+                val regimeAssetTag = if (module.assetEmpiricalTrades > 0) {
+                    "Regime ${String.format("%.0f%%", module.regimeEmpiricalWinRate)} • Asset ${String.format("%.0f%%", module.assetEmpiricalWinRate)} (${module.assetEmpiricalTrades})"
+                } else {
+                    "Regime Win ${String.format("%.0f%%", module.regimeEmpiricalWinRate)} (n=${module.regimeEmpiricalTrades})"
+                }
                 Text(
-                    text = "Regime Win ${String.format("%.0f%%", module.regimeEmpiricalWinRate)} (n=${module.regimeEmpiricalTrades})",
+                    text = regimeAssetTag,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

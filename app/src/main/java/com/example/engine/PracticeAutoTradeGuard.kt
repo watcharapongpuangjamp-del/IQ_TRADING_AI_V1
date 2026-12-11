@@ -200,6 +200,14 @@ object PracticeAutoTradeGuard {
             )
         }
 
+        if (!signal.antiChasingPassed) {
+            return buildDecision(
+                false,
+                AutoTradeGuardStatus.WAIT_SIGNAL,
+                signal.liveBarDivergenceNote.ifBlank { "ป้องกันไล่ราคา: แท่งปัจจุบันมีไส้เทียนหรือดีดแรงผิดปกติ" }
+            )
+        }
+
         if (signal.calibratedProbability < minProbabilityFloor) {
             return buildDecision(
                 false,
@@ -243,10 +251,11 @@ object PracticeAutoTradeGuard {
         }
 
         val scaleTag = if (defensiveScale < 1.0) " (ลดขนาดไม้ป้องกันความเสี่ยงเหลือ $$recommendedStake)" else ""
+        val consensusTag = if (signal.ensembleDirectionSummary.isNotBlank()) " • ${signal.ensembleDirectionSummary}" else ""
         return buildDecision(
             true,
             AutoTradeGuardStatus.ARMED,
-            "พร้อมยิง Practice ${signal.direction.name} • $strategyName (P=${(signal.calibratedProbability * 100).toInt()}%)$scaleTag"
+            "พร้อมยิง Practice ${signal.direction.name} • $strategyName (P=${(signal.calibratedProbability * 100).toInt()}%$consensusTag)$scaleTag"
         )
     }
 }

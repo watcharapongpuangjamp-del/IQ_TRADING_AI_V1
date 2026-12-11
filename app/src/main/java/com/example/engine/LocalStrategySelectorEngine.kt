@@ -178,11 +178,12 @@ object LocalStrategySelectorEngine {
         currentRegime: MarketRegime,
         settledTrades: List<TradeRecord> = emptyList(),
         autoSelect: Boolean = true,
-        pinnedStrategyId: String? = null
+        pinnedStrategyId: String? = null,
+        instrument: String = ""
     ): StrategySelectionReport {
         val ordered = candles.sortedBy { it.timestampMillis }
         val profiles = templates.map { template ->
-            val metrics = walkForwardMetrics(template, ordered, settledTrades, currentRegime)
+            val metrics = walkForwardMetrics(template, ordered, settledTrades, currentRegime, instrument = instrument)
             val fit = computeRegimeFit(template.targetRegimes, currentRegime)
             val sampleWeight = min(1.0, metrics.sampleCount / 12.0)
             val bayesianEvComponent = metrics.bayesianExpectedValue.coerceIn(-1.0, 1.0) * sampleWeight
@@ -190,6 +191,11 @@ object LocalStrategySelectorEngine {
             val ddPenalty = min(0.45, metrics.maxDrawdown / 100.0)
             val regimeEdgeBonus = if (metrics.regimeEmpiricalTrades >= 3) {
                 ((metrics.regimeEmpiricalWinRate - 54.0) / 46.0).coerceIn(-0.35, 0.35) * 14.0
+            } else {
+                0.0
+            }
+            val assetEdgeBonus = if (metrics.assetEmpiricalTrades >= 3) {
+                ((metrics.assetEmpiricalWinRate - 54.0) / 46.0).coerceIn(-0.35, 0.35) * 12.0
             } else {
                 0.0
             }
@@ -203,7 +209,8 @@ object LocalStrategySelectorEngine {
                     (bayesianEvComponent * 22.0) +
                     (pfComponent * 20.0) +
                     (sampleWeight * 8.0) +
-                    regimeEdgeBonus -
+                    regimeEdgeBonus +
+                    assetEdgeBonus -
                     (ddPenalty * 16.0) -
                     degradationPenalty
                 ).coerceIn(0.0, 100.0)
@@ -230,7 +237,9 @@ object LocalStrategySelectorEngine {
                 empiricalWinRate = metrics.empiricalWinRate,
                 regimeEmpiricalTrades = metrics.regimeEmpiricalTrades,
                 regimeEmpiricalWinRate = metrics.regimeEmpiricalWinRate,
-                healthStatus = metrics.healthStatus
+                healthStatus = metrics.healthStatus,
+                assetEmpiricalTrades = metrics.assetEmpiricalTrades,
+                assetEmpiricalWinRate = metrics.assetEmpiricalWinRate
             )
         }
 
@@ -351,6 +360,15 @@ object LocalStrategySelectorEngine {
             confAdjust += 3
             supporting.add("สถิติ Practice ยืนยันผลบวก (${String.format("%.0f%%", selectedModule.empiricalWinRate)} จาก ${selectedModule.empiricalSettledTrades} ไม้)")
         }
+        if (selectedModule != null && selectedModule.assetEmpiricalTrades >= 3) {
+            if (selectedModule.assetEmpiricalWinRate < 45.0) {
+                confAdjust -= 6
+                contradicting.add("สถิติเฉพาะคู่นี้ต่ำ (${String.format("%.0f%%", selectedModule.assetEmpiricalWinRate)} จาก ${selectedModule.assetEmpiricalTrades} ไม้)")
+            } else if (selectedModule.assetEmpiricalWinRate >= 60.0) {
+                confAdjust += 2
+                supporting.add("เข้ากับสินทรัพย์นี้ (${String.format("%.0f%%", selectedModule.assetEmpiricalWinRate)} จาก ${selectedModule.assetEmpiricalTrades} ไม้)")
+            }
+        }
 
         val fusedConfidence = (mlSignal.confidenceScore + confAdjust).coerceIn(10, 97)
         val fusedProb = (mlSignal.calibratedProbability + probAdjust).coerceIn(0.47, 0.76)
@@ -359,6 +377,7 @@ object LocalStrategySelectorEngine {
         val mtfBlocked = modId == "mtf_confirmation" && mtfReport?.alignmentState == com.example.model.AlignmentState.CONFLICTING
 
         val fusedDirection = when {
+            !mlSignal.antiChasingPassed -> TradeDirection.NO_TRADE
             mlSignal.direction == TradeDirection.NO_TRADE -> TradeDirection.NO_TRADE
             mtfBlocked -> TradeDirection.NO_TRADE
             fusedConfidence < effectiveMinConf -> TradeDirection.NO_TRADE
@@ -369,7 +388,11 @@ object LocalStrategySelectorEngine {
         val fusedExplanation = when (fusedDirection) {
             TradeDirection.CALL -> "${selectedModule?.name ?: strategy.name} + ${mlSignal.sourceLabel} เห็นพ้อง CALL (P=${(fusedProb * 100).toInt()}%, Conf $fusedConfidence%)"
             TradeDirection.PUT -> "${selectedModule?.name ?: strategy.name} + ${mlSignal.sourceLabel} เห็นพ้อง PUT (P=${(fusedProb * 100).toInt()}%, Conf $fusedConfidence%)"
-            TradeDirection.NO_TRADE -> "Hybrid Gate: NO TRADE (Conf $fusedConfidence% / เกณฑ์ $effectiveMinConf% — ${contradicting.firstOrNull() ?: "รอสัญญาณสอดคล้อง"})"
+            TradeDirection.NO_TRADE -> if (!mlSignal.antiChasingPassed) {
+                "Anti-Chasing Gate: NO TRADE (${mlSignal.liveBarDivergenceNote})"
+            } else {
+                "Hybrid Gate: NO TRADE (Conf $fusedConfidence% / เกณฑ์ $effectiveMinConf% — ${contradicting.firstOrNull() ?: "รอสัญญาณสอดคล้อง"})"
+            }
         }
 
         val fusedRiskAssessment = if (fusedDirection == TradeDirection.NO_TRADE) {
@@ -400,7 +423,9 @@ object LocalStrategySelectorEngine {
         val empiricalWinRate: Double,
         val regimeEmpiricalTrades: Int,
         val regimeEmpiricalWinRate: Double,
-        val healthStatus: com.example.model.StrategyHealthStatus
+        val healthStatus: com.example.model.StrategyHealthStatus,
+        val assetEmpiricalTrades: Int = 0,
+        val assetEmpiricalWinRate: Double = winRate
     )
 
     private fun walkForwardMetrics(
@@ -408,7 +433,8 @@ object LocalStrategySelectorEngine {
         ordered: List<Candle>,
         settledTrades: List<TradeRecord>,
         currentRegime: MarketRegime,
-        payoutRate: Double = 0.85
+        payoutRate: Double = 0.85,
+        instrument: String = ""
     ): WalkForwardMetrics {
         val wfOutcomes = mutableListOf<Double>()
         if (ordered.size >= 40) {
@@ -427,8 +453,10 @@ object LocalStrategySelectorEngine {
             }
         }
 
+        val normalizedTargetAsset = instrument.substringBefore(" (").trim()
         val empiricalOutcomes = mutableListOf<Double>()
         val regimeOutcomes = mutableListOf<Double>()
+        val assetOutcomes = mutableListOf<Double>()
         settledTrades.sortedBy { it.createdAtMillis }.forEach { trade ->
             if ((trade.status == TradeStatus.WON.name || trade.status == TradeStatus.LOST.name) &&
                 (trade.strategyName.equals(template.name, ignoreCase = true) ||
@@ -439,6 +467,12 @@ object LocalStrategySelectorEngine {
                 empiricalOutcomes.add(normRet)
                 if (trade.marketRegime.equals(currentRegime.name, ignoreCase = true)) {
                     regimeOutcomes.add(normRet)
+                }
+                if (normalizedTargetAsset.isNotBlank()) {
+                    val tradeAsset = trade.instrument.substringBefore(" (").trim()
+                    if (tradeAsset.equals(normalizedTargetAsset, ignoreCase = true)) {
+                        assetOutcomes.add(normRet)
+                    }
                 }
             }
         }
@@ -464,8 +498,14 @@ object LocalStrategySelectorEngine {
         } else {
             empWinRate
         }
+        val assetN = assetOutcomes.size
+        val assetWinRate = if (assetN > 0) {
+            (assetOutcomes.count { it > 0.0 }.toDouble() / assetN) * 100.0
+        } else {
+            empWinRate
+        }
 
-        val recent4 = empiricalOutcomes.takeLast(4)
+        val recent4 = (if (assetN >= 4) assetOutcomes else empiricalOutcomes).takeLast(4)
         val recent4Losses = recent4.count { it <= 0.0 }
         val healthStatus = when {
             empN >= 4 && (bayesianEv < -0.18 || recent4Losses >= 3) ->
@@ -488,7 +528,9 @@ object LocalStrategySelectorEngine {
                 empiricalWinRate = 50.0,
                 regimeEmpiricalTrades = 0,
                 regimeEmpiricalWinRate = 50.0,
-                healthStatus = com.example.model.StrategyHealthStatus.WARMING
+                healthStatus = com.example.model.StrategyHealthStatus.WARMING,
+                assetEmpiricalTrades = 0,
+                assetEmpiricalWinRate = 50.0
             )
         }
 
@@ -520,7 +562,9 @@ object LocalStrategySelectorEngine {
             empiricalWinRate = (empWinRate * 100).toInt() / 100.0,
             regimeEmpiricalTrades = regN,
             regimeEmpiricalWinRate = (regWinRate * 100).toInt() / 100.0,
-            healthStatus = healthStatus
+            healthStatus = healthStatus,
+            assetEmpiricalTrades = assetN,
+            assetEmpiricalWinRate = (assetWinRate * 100).toInt() / 100.0
         )
     }
 

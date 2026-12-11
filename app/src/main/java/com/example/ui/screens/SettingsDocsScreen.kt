@@ -75,6 +75,7 @@ import com.example.model.BackupRestorePreview
 import com.example.model.BrokerDryRunReport
 import com.example.model.DeviceSecurityReport
 import com.example.model.ExecutionMode
+import com.example.model.ExecutionStage
 import com.example.model.IntegrationSettings
 import com.example.model.InternetConnectionStatus
 import com.example.model.LiveReadinessReport
@@ -82,8 +83,10 @@ import com.example.model.LocalDatabaseStats
 import com.example.model.PracticeConnectionMode
 import com.example.model.PracticeSessionState
 import com.example.model.RiskPolicy
+import com.example.model.RuntimeMonitorSnapshot
 import com.example.model.SavedCredentialSummary
 import com.example.model.SecurityVaultPreferences
+import com.example.model.StreamTransportMode
 import com.example.model.SystemDiagnosticsReport
 import com.example.model.UnlockedCredentialSecret
 import com.example.model.UserProfile
@@ -170,6 +173,10 @@ fun SettingsDocsScreen(
     onRestoreEncryptedBackup: suspend (bytes: ByteArray, passphrase: String, strategy: BackupImportStrategy) -> Result<Int> = { _, _, _ ->
         Result.failure(UnsupportedOperationException("ยังไม่ได้เชื่อมต่อ Backup Engine"))
     },
+    runtimeMonitor: RuntimeMonitorSnapshot? = null,
+    streamTransport: StreamTransportMode = StreamTransportMode.LOCAL_SIMULATION,
+    executionStage: ExecutionStage = ExecutionStage.IDLE,
+    onRefreshRuntimeMonitor: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -310,7 +317,11 @@ fun SettingsDocsScreen(
                         isDryRunBusy = isDryRunBusy,
                         onRunBrokerDryRun = onRunBrokerDryRun,
                         biometricCapability = deviceSecurity.biometricCapability,
-                        onAuthFeedback = onSecurityFeedback
+                        onAuthFeedback = onSecurityFeedback,
+                        runtimeMonitor = runtimeMonitor,
+                        streamTransport = streamTransport,
+                        executionStage = executionStage,
+                        onRefreshRuntimeMonitor = onRefreshRuntimeMonitor
                     )
                 }
             } else {

@@ -414,7 +414,8 @@ private fun LocalTradingShell(
                                 },
                                 internetStatus = internetStatus,
                                 deviceSecurity = deviceSecurity,
-                                onRefreshNetworkSecurity = { viewModel.refreshDeviceAndNetworkStatus(true) }
+                                onRefreshNetworkSecurity = { viewModel.refreshDeviceAndNetworkStatus(true) },
+                                onRefreshRuntimeMonitor = { viewModel.refreshRuntimeMonitorSnapshot(true) }
                             )
                         }
                         composable(NavRoutes.STRATEGY) {
@@ -445,6 +446,8 @@ private fun LocalTradingShell(
                                 onSelectMlModel = viewModel::selectActiveMlModel,
                                 mlCalibrations = mlCalibrations,
                                 onCalibrateLocalMl = { viewModel.calibrateOnDeviceMlModels(true) },
+                                onTrainLocalMl = { viewModel.trainOnDeviceMlModels(true) },
+                                onRollbackLocalMl = { id -> viewModel.rollbackOnDeviceMlCalibration(id) },
                                 autoBacktestGate = autoBacktestGate,
                                 iqOptionConnected = practiceSession.connected && practiceSession.isRealBrokerSession,
                                 onRunCustomBacktest = viewModel::runCustomStrategyBacktest,
@@ -527,7 +530,11 @@ private fun LocalTradingShell(
                                 onUnlockVaultCredentialWithCipher = viewModel::unlockVaultCredential,
                                 onExportEncryptedBackup = viewModel::exportEncryptedBackup,
                                 onPreviewEncryptedBackup = viewModel::previewEncryptedBackup,
-                                onRestoreEncryptedBackup = viewModel::restoreEncryptedBackup
+                                onRestoreEncryptedBackup = viewModel::restoreEncryptedBackup,
+                                runtimeMonitor = terminalState.runtimeMonitor,
+                                streamTransport = terminalState.streamTransport,
+                                executionStage = terminalState.executionStage,
+                                onRefreshRuntimeMonitor = { viewModel.refreshRuntimeMonitorSnapshot(true) }
                             )
                         }
                     }

@@ -262,7 +262,13 @@ data class SignalAnalysis(
     val riskAssessment: String,
     val explanation: String,
     val expiresAtMillis: Long,
-    val sourceLabel: String = "Local Heuristic"
+    val sourceLabel: String = "Local Heuristic",
+    val isClosedBarConfirmed: Boolean = true,
+    val liveBarDivergenceNote: String = "",
+    val ensembleAgreeCount: Int = 0,
+    val ensembleTotalModels: Int = 4,
+    val ensembleDirectionSummary: String = "",
+    val antiChasingPassed: Boolean = true
 )
 
 enum class AlignmentState(val labelTh: String) {
@@ -564,7 +570,9 @@ data class StrategyModuleSummary(
     val empiricalWinRate: Double = winRate,
     val regimeEmpiricalTrades: Int = 0,
     val regimeEmpiricalWinRate: Double = winRate,
-    val healthStatus: StrategyHealthStatus = StrategyHealthStatus.WARMING
+    val healthStatus: StrategyHealthStatus = StrategyHealthStatus.WARMING,
+    val assetEmpiricalTrades: Int = 0,
+    val assetEmpiricalWinRate: Double = winRate
 )
 
 data class StrategySelectionReport(
@@ -1012,7 +1020,12 @@ data class LocalMlCalibrationState(
     val driftScore: Double = 0.0,
     val driftNotes: String = "ใช้ค่าเริ่มต้น — รอผลเทรดปิดบัญชีอย่างน้อย 8 ไม้เพื่อคาลิเบรต",
     val featureWeights: Map<String, Double> = emptyMap(),
-    val lastCalibratedAtMillis: Long = 0L
+    val lastCalibratedAtMillis: Long = 0L,
+    val modelVersion: Int = 1,
+    val datasetVersion: String = "v1_local",
+    val checkpointStatus: String = "INITIAL",
+    val rollbackAvailable: Boolean = false,
+    val previousCheckpointJson: String = ""
 )
 
 data class AutoBacktestGateStatus(
@@ -1076,3 +1089,27 @@ data class BackupRestorePreview(
     val encryptedValid: Boolean = true,
     val summaryMessage: String = ""
 )
+
+data class RuntimeLogEntry(
+    val timestampMillis: Long = System.currentTimeMillis(),
+    val source: String,
+    val message: String,
+    val isAlert: Boolean = false
+)
+
+data class RuntimeMonitorSnapshot(
+    val lastHeartbeatMillis: Long = 0L,
+    val streamTickCount: Long = 0L,
+    val lastTickIntervalMs: Long = 0L,
+    val analysisDurationMs: Long = 0L,
+    val candlesBufferedCount: Int = 0,
+    val autoTradeCycleCount: Int = 0,
+    val lastAutoDecisionReason: String = "รอข้อมูลวิเคราะห์...",
+    val executionStageLabel: String = "IDLE",
+    val openPendingOrdersCount: Int = 0,
+    val jvmHeapUsedMb: Int = 0,
+    val jvmHeapMaxMb: Int = 0,
+    val roomDatabaseHealthy: Boolean = true,
+    val recentEvents: List<RuntimeLogEntry> = emptyList()
+)
+

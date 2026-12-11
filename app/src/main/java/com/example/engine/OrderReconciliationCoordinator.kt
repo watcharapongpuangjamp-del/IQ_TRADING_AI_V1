@@ -3,6 +3,7 @@ package com.example.engine
 import com.example.data.remote.BackendConnectorClient
 import com.example.data.remote.IqOptionDirectClient
 import com.example.data.remote.IqOptionProtocolCodec
+import com.example.data.remote.IqOptionSettlement
 import com.example.data.repository.LocalTradingRepository
 import com.example.model.Candle
 import com.example.model.ExecutionMode
@@ -12,6 +13,7 @@ import com.example.model.LocalOrderLedgerEntry
 import com.example.model.OrderLifecycleState
 import com.example.model.PracticeConnectionMode
 import com.example.model.ReconcileSummary
+import com.example.model.Timeframe
 import com.example.model.TradeDirection
 import com.example.model.TradeStatus
 import kotlinx.coroutines.async
@@ -159,22 +161,31 @@ class OrderReconciliationCoordinator(
             )
         }
 
-        // Concurrently query IQ Option settlements for all broker-backed entries so N orders resolve in ~3s instead of N*20s
-        val iqQueryResults = if (iqDirectClient != null && connectionMode != PracticeConnectionMode.HYBRID_BACKEND) {
+        // Query IQ Option batch history first, then fill any remaining pending entries concurrently
+        val iqQueryResults: Map<String, IqOptionSettlement?> = if (
+            iqDirectClient != null && connectionMode != PracticeConnectionMode.HYBRID_BACKEND
+        ) {
+            val brokerEntries = unresolved.filter { !it.brokerOrderId.isNullOrBlank() }
+            val batchTargets = brokerEntries.map { Triple(it.brokerOrderId!!, it.amount, it.entryPrice) }
+            val batchMap = if (batchTargets.isNotEmpty() && iqDirectClient.isConnected) {
+                runCatching { iqDirectClient.fetchRecentClosedSettlementBatch(batchTargets) }
+                    .getOrDefault(emptyMap())
+            } else {
+                emptyMap()
+            }
             coroutineScope {
-                unresolved.filter { !it.brokerOrderId.isNullOrBlank() }
-                    .map { entry ->
-                        async {
-                            val settled = iqDirectClient.queryPersistedOrderSettlement(
-                                optionId = entry.brokerOrderId!!,
-                                stake = entry.amount,
-                                fallbackEntryPrice = entry.entryPrice
-                            ).getOrNull()
-                            entry.orderId to settled
-                        }
+                brokerEntries.map { entry ->
+                    async {
+                        val bId = entry.brokerOrderId!!
+                        val fromBatch = batchMap[bId]
+                        val resolved = fromBatch ?: iqDirectClient.queryPersistedOrderSettlement(
+                            optionId = bId,
+                            stake = entry.amount,
+                            fallbackEntryPrice = entry.entryPrice
+                        ).getOrNull()
+                        entry.orderId to resolved
                     }
-                    .awaitAll()
-                    .toMap()
+                }.awaitAll().toMap()
             }
         } else {
             emptyMap()
@@ -255,9 +266,21 @@ class OrderReconciliationCoordinator(
                         nowMillis >= (if (entry.expiresAtMillis > 0L) entry.expiresAtMillis else entry.createdAtMillis + 60_000L) + brokerGraceMillis
                     ) {
                         val targetExpiryMillis = if (entry.expiresAtMillis > 0L) entry.expiresAtMillis else entry.createdAtMillis + 60_000L
-                        val candles = resolveCandlesForInstrument(entry.instrument, candlesByInstrument)
-                        val exitCandle = candles.firstOrNull { it.timestampMillis >= targetExpiryMillis }
-                            ?: candles.lastOrNull()
+                        var candles = resolveCandlesForInstrument(entry.instrument, candlesByInstrument)
+                        val tfSec = Timeframe.fromCode(entry.timeframe).defaultExpirySec
+                        val hasCoveringBar = candles.any { it.timestampMillis < targetExpiryMillis && it.timestampMillis >= targetExpiryMillis - tfSec * 2_000L }
+                        if (!hasCoveringBar && iqDirectClient.isConnected) {
+                            val activeIdFromLabel = extractActiveIdFromLabel(entry.instrument)
+                            val fetched = if (activeIdFromLabel != null) {
+                                iqDirectClient.fetchCandlesForActiveId(activeIdFromLabel, tfSec, 30).getOrNull()
+                            } else {
+                                iqDirectClient.fetchCandles(entry.instrument.substringBefore(" (").trim(), tfSec, 30).getOrNull()
+                            }
+                            if (!fetched.isNullOrEmpty()) {
+                                candles = fetched
+                            }
+                        }
+                        val exitCandle = findExpiryClosingCandle(candles, targetExpiryMillis)
                         if (exitCandle != null) {
                             val exitPrice = exitCandle.close
                             val dir = TradeDirection.safeValueOf(entry.direction)
@@ -329,8 +352,7 @@ class OrderReconciliationCoordinator(
                         unknownCount++
                     } else if (nowMillis >= entry.expiresAtMillis && entry.expiresAtMillis > 0L) {
                         val candles = resolveCandlesForInstrument(entry.instrument, candlesByInstrument)
-                        val exitCandle = candles.firstOrNull { it.timestampMillis >= entry.expiresAtMillis }
-                            ?: candles.lastOrNull()
+                        val exitCandle = findExpiryClosingCandle(candles, entry.expiresAtMillis)
                         val exitPrice = exitCandle?.close ?: entry.entryPrice
                         val dir = TradeDirection.safeValueOf(entry.direction)
                         val isDraw = abs(exitPrice - entry.entryPrice) < 1e-9
@@ -393,5 +415,25 @@ class OrderReconciliationCoordinator(
             failedCount = failedCount,
             message = summaryText
         )
+    }
+
+    companion object {
+        /**
+         * IQ Option candles are keyed by bar open timestamp (`from`).
+         * A candle closing AT `expiresAtMillis` opened before `expiresAtMillis` (`timestampMillis < expiresAtMillis`).
+         * Using `>= expiresAtMillis` mistakenly evaluates the next bar after expiry.
+         */
+        fun findExpiryClosingCandle(candles: List<Candle>, expiresAtMillis: Long): Candle? {
+            if (candles.isEmpty()) return null
+            val sorted = candles.sortedBy { it.timestampMillis }
+            if (expiresAtMillis <= 0L) return sorted.lastOrNull()
+            return sorted.lastOrNull { it.timestampMillis < expiresAtMillis }
+                ?: sorted.firstOrNull()
+        }
+
+        fun extractActiveIdFromLabel(rawInstrument: String): Int? {
+            val match = Regex("#(\\d+)").find(rawInstrument) ?: return null
+            return match.groupValues[1].toIntOrNull()?.takeIf { it > 0 }
+        }
     }
 }
