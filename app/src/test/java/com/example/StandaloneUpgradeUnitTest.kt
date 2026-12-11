@@ -11,9 +11,11 @@ import com.example.data.local.LocalOrderLedgerEntity
 import com.example.data.local.LocalTradeCacheEntity
 import com.example.data.local.TradingDatabase
 import com.example.data.repository.LocalTradingRepository
+import com.example.data.remote.InitializationSnapshot
 import com.example.data.remote.IqOptionAuthOutcome
 import com.example.data.remote.IqOptionDirectClient
 import com.example.data.remote.IqOptionProtocolCodec
+import com.example.data.remote.TradableActiveCandidate
 import com.example.engine.LiveReadinessEvaluator
 import com.example.engine.LocalBacktestEngine
 import com.example.engine.LocalMlCalibrationEngine
@@ -52,6 +54,7 @@ import com.example.model.UserProfile
 import com.example.security.EncryptedBackupEngine
 import com.example.security.PlayIntegrityVerifier
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1923,5 +1926,133 @@ class StandaloneUpgradeUnitTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun `iq option expiration timestamp respects 1m 5m 15m and caps turbo 5m within slot 5`() {
+        val codec = IqOptionProtocolCodec
+
+        // Case A: secondsLeft >= 35 (at :10 past the minute) vs < 35 (at :40 past the minute)
+        val minuteStart = 1_700_000_040L // divisible by 60 -> 1700000040 / 60 = 28333334.0
+        val at10Sec = minuteStart + 10L  // secondsLeft = 50 >= 35
+        val at40Sec = minuteStart + 40L  // secondsLeft = 20 < 35
+
+        val (exp1mEarly, type1mEarly) = codec.computeExpirationTimestamp(at10Sec, 60)
+        assertEquals(3, type1mEarly)
+        assertEquals(minuteStart + 60L, exp1mEarly)
+
+        val (exp1mLate, type1mLate) = codec.computeExpirationTimestamp(at40Sec, 60)
+        assertEquals(3, type1mLate)
+        assertEquals(minuteStart + 120L, exp1mLate)
+
+        // 5m (300s) MUST stay in Turbo (type 3) and NEVER exceed currentMinute + 300 (slot 5)
+        val (exp5mEarly, type5mEarly) = codec.computeExpirationTimestamp(at10Sec, 300)
+        assertEquals(3, type5mEarly)
+        assertEquals(minuteStart + 300L, exp5mEarly)
+        assertTrue((exp5mEarly - at10Sec) in 240L..300L)
+
+        val (exp5mLate, type5mLate) = codec.computeExpirationTimestamp(at40Sec, 300)
+        assertEquals(3, type5mLate)
+        assertEquals(minuteStart + 300L, exp5mLate)
+        assertTrue((exp5mLate - at40Sec) in 240L..300L)
+
+        // 15m (900s) MUST route to Binary (type 1) aligned to 900s grid with >= 780s lead
+        val (exp15m, type15m) = codec.computeExpirationTimestamp(at40Sec, 900)
+        assertEquals(1, type15m)
+        assertEquals(0L, exp15m % 900L)
+        assertTrue((exp15m - at40Sec) >= 780L)
+    }
+
+    @Test
+    fun `iq option digital bucket selector infers period when omitted and never downgrades 5m or 15m to 1m`() {
+        val codec = IqOptionProtocolCodec
+        val nowSec = 1_700_000_040L
+
+        // Omitted "period" field: symbols use T1MCSPT / T5MCSPT / PT15MCALL
+        val multiBuckets = JSONArray(
+            """
+            [
+              {
+                "expiration": ${nowSec + 60L},
+                "deadtime": 25,
+                "index": 1001,
+                "data": [
+                  {"symbol": "do76A20261211D000100T1MCSPT", "direction": "call", "instrument_index": 1001}
+                ]
+              },
+              {
+                "expiration": ${nowSec + 300L},
+                "deadtime": 30,
+                "index": 1005,
+                "data": [
+                  {"symbol": "do76A20261211D000500T5MCSPT", "direction": "call", "instrument_index": 1005}
+                ]
+              },
+              {
+                "expiration": ${nowSec + 900L},
+                "deadtime": 30,
+                "index": 1015,
+                "data": [
+                  {"symbol": "do76A20261211D001500PT15MCSPT", "direction": "call", "instrument_index": 1015}
+                ]
+              }
+            ]
+            """.trimIndent()
+        )
+
+        val picked1m = codec.selectDigitalInstrument(multiBuckets, 76, "EUR/USD", "CALL", 60, 1.0850, nowSec)
+        assertNotNull(picked1m)
+        assertEquals("do76A20261211D000100T1MCSPT", picked1m!!.instrumentId)
+        assertEquals(nowSec + 60L, picked1m.expirationSec)
+
+        val picked5m = codec.selectDigitalInstrument(multiBuckets, 76, "EUR/USD", "CALL", 300, 1.0850, nowSec)
+        assertNotNull(picked5m)
+        assertEquals("do76A20261211D000500T5MCSPT", picked5m!!.instrumentId)
+        assertEquals(nowSec + 300L, picked5m.expirationSec)
+
+        val picked15m = codec.selectDigitalInstrument(multiBuckets, 76, "EUR/USD", "CALL", 900, 1.0850, nowSec)
+        assertNotNull(picked15m)
+        assertEquals("do76A20261211D001500PT15MCSPT", picked15m!!.instrumentId)
+        assertEquals(nowSec + 900L, picked15m.expirationSec)
+
+        // Even with opaque symbols (no T5M/PT15M), remaining offset differentiates 5m vs 15m without defaulting to 1m
+        val opaqueBuckets = JSONArray(
+            """
+            [
+              {"expiration": ${nowSec + 60L}, "data": [{"symbol": "DIG_A_1", "direction": "put"}]},
+              {"expiration": ${nowSec + 300L}, "data": [{"symbol": "DIG_A_5", "direction": "put"}]},
+              {"expiration": ${nowSec + 900L}, "data": [{"symbol": "DIG_A_15", "direction": "put"}]}
+            ]
+            """.trimIndent()
+        )
+        assertEquals("DIG_A_5", codec.selectDigitalInstrument(opaqueBuckets, 1, "EUR/USD", "PUT", 300, 1.08, nowSec)?.instrumentId)
+        assertEquals("DIG_A_15", codec.selectDigitalInstrument(opaqueBuckets, 1, "EUR/USD", "PUT", 900, 1.08, nowSec)?.instrumentId)
+
+        // If ONLY a 1m bucket is available, 5m and 15m MUST return null rather than executing 1m!
+        val only1mBucket = JSONArray(
+            """[{"expiration": ${nowSec + 60L}, "data": [{"symbol": "DIG_ONLY_1M", "direction": "call"}]}]"""
+        )
+        assertNull(codec.selectDigitalInstrument(only1mBucket, 1, "EUR/USD", "CALL", 300, 1.08, nowSec))
+        assertNull(codec.selectDigitalInstrument(only1mBucket, 1, "EUR/USD", "CALL", 900, 1.08, nowSec))
+    }
+
+    @Test
+    fun `iq option resolveTradableTargets routes 5m to turbo and 15m strictly to binary`() {
+        val codec = IqOptionProtocolCodec
+        val snapshot = InitializationSnapshot(
+            fetchedAtMs = System.currentTimeMillis(),
+            candidates = listOf(
+                TradableActiveCandidate(1, "EURUSD", "EURUSD", optionTypeId = 3, isOtc = false, enabled = true, isSuspended = false, scheduleOpen = true, profitPercent = 85),
+                TradableActiveCandidate(1, "EURUSD", "EURUSD", optionTypeId = 1, isOtc = false, enabled = true, isSuspended = false, scheduleOpen = true, profitPercent = 82)
+            )
+        )
+
+        val targets5m = codec.resolveTradableTargets("EUR/USD", 300, snapshot)
+        assertTrue(targets5m.isNotEmpty())
+        assertTrue(targets5m.all { it.optionTypeId == 3 })
+
+        val targets15m = codec.resolveTradableTargets("EUR/USD", 900, snapshot)
+        assertTrue(targets15m.isNotEmpty())
+        assertTrue(targets15m.all { it.optionTypeId == 1 })
     }
 }

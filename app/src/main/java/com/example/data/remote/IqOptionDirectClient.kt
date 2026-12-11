@@ -280,8 +280,11 @@ object IqOptionProtocolCodec {
         cachedActiveId: Int? = null,
         fallbackProfitPercent: Int = 85
     ): List<TradableActiveCandidate> {
-        val preferredType = if (expirySeconds <= 300) 3 else 1
-        val alternateType = if (preferredType == 3) 1 else 3
+        val allowedTypes = when {
+            expirySeconds > 300 -> listOf(1) // >5m: Binary only (never downgrade 15m to 5m/1m Turbo)
+            expirySeconds >= 240 -> listOf(3) // 5m: Turbo 5m first (fallback tries Digital 5m, not 15m+ Binary)
+            else -> listOf(3, 1) // 1m / 30s
+        }
         val baseTicker = normalizeTicker(instrument)
         val explicitOtc = baseTicker.endsWith("-OTC")
         val rootTicker = baseTicker.removeSuffix("-OTC")
@@ -300,14 +303,13 @@ object IqOptionProtocolCodec {
             val fallbackEnabledMatches = initSnapshot.candidates.filter { it.enabled && !it.isSuspended }
             for (pool in listOf(openMatches, fallbackEnabledMatches)) {
                 if (pool.isEmpty()) continue
-                if (explicitOtc) {
-                    pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == preferredType }.forEach(::addCandidate)
-                    pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == alternateType }.forEach(::addCandidate)
-                } else {
-                    pool.filter { it.normalizedTicker == rootTicker && it.optionTypeId == preferredType }.forEach(::addCandidate)
-                    pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == preferredType }.forEach(::addCandidate)
-                    pool.filter { it.normalizedTicker == rootTicker && it.optionTypeId == alternateType }.forEach(::addCandidate)
-                    pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == alternateType }.forEach(::addCandidate)
+                for (optType in allowedTypes) {
+                    if (explicitOtc) {
+                        pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == optType }.forEach(::addCandidate)
+                    } else {
+                        pool.filter { it.normalizedTicker == rootTicker && it.optionTypeId == optType }.forEach(::addCandidate)
+                        pool.filter { it.normalizedTicker == otcTicker && it.optionTypeId == optType }.forEach(::addCandidate)
+                    }
                 }
                 if (ordered.isNotEmpty()) break
             }
@@ -315,8 +317,7 @@ object IqOptionProtocolCodec {
 
         if (ordered.isEmpty()) {
             val fallbackIds = candidateActiveIds(instrument, cachedActiveId)
-            val types = listOf(preferredType, alternateType)
-            for (optType in types) {
+            for (optType in allowedTypes) {
                 for (aid in fallbackIds) {
                     val isOtc = OTC_ACTIVE_IDS[instrument] == aid && PRIMARY_ACTIVE_IDS[instrument] != aid
                     addCandidate(
@@ -388,6 +389,43 @@ object IqOptionProtocolCodec {
             lower == "false"
     }
 
+    private val digitalIsoPeriodRegex = Regex("PT(\\d+)M", RegexOption.IGNORE_CASE)
+    private val digitalShortPeriodRegex = Regex("T(\\d+)M[CPS]", RegexOption.IGNORE_CASE)
+
+    fun inferDigitalBucketPeriodSec(
+        bucket: JSONObject,
+        expEpochSec: Long,
+        nowEpochSec: Long
+    ): Long {
+        val explicitPeriod = bucket.optLong("period", 0L)
+        if (explicitPeriod > 0L) return explicitPeriod
+
+        val dataArr = bucket.optJSONArray("data")
+        if (dataArr != null) {
+            for (j in 0 until dataArr.length()) {
+                val entry = dataArr.optJSONObject(j) ?: continue
+                val sym = entry.optString("symbol", "")
+                    .ifBlank { entry.optString("instrument_id", "") }
+                    .trim()
+                if (sym.isBlank()) continue
+                digitalIsoPeriodRegex.find(sym)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { mins ->
+                    if (mins > 0L) return mins * 60L
+                }
+                digitalShortPeriodRegex.find(sym)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { mins ->
+                    if (mins > 0L) return mins * 60L
+                }
+                break
+            }
+        }
+
+        val remaining = (expEpochSec - nowEpochSec).coerceAtLeast(60L)
+        return when {
+            remaining >= 600L -> 900L
+            remaining >= 180L -> 300L
+            else -> 60L
+        }
+    }
+
     fun selectDigitalInstrument(
         instrumentsArray: JSONArray?,
         activeId: Int,
@@ -399,21 +437,38 @@ object IqOptionProtocolCodec {
     ): DigitalInstrumentSelection? {
         if (instrumentsArray == null || instrumentsArray.length() == 0) return null
         val dirLower = direction.trim().lowercase()
-        val buckets = mutableListOf<Triple<Long, Long, JSONObject>>()
+        data class BucketMatch(
+            val periodPenalty: Long,
+            val remainingPenalty: Long,
+            val expSec: Long,
+            val bucket: JSONObject
+        )
+        val buckets = mutableListOf<BucketMatch>()
         for (i in 0 until instrumentsArray.length()) {
             val item = instrumentsArray.optJSONObject(i) ?: continue
             var exp = item.optLong("expiration", 0L)
             if (exp > 10_000_000_000L) exp /= 1000L
             val deadtime = item.optLong("deadtime", 30L).coerceAtLeast(10L)
-            if (exp <= nowEpochSec + deadtime + 5L) continue
-            val period = item.optLong("period", 60L)
-            val periodPenalty = kotlin.math.abs(period - periodSec.toLong())
-            buckets.add(Triple(periodPenalty, exp, item))
+            val remainingSec = exp - nowEpochSec
+            if (remainingSec <= deadtime + 5L) continue
+
+            val inferredPeriod = inferDigitalBucketPeriodSec(item, exp, nowEpochSec)
+            // Strictly prevent 5m/15m requests from silently falling back to a 1m Digital bucket
+            if (periodSec >= 600 && (inferredPeriod < 540L || remainingSec < 300L)) continue
+            if (periodSec >= 240 && (inferredPeriod < 180L || remainingSec < 120L)) continue
+
+            val periodPenalty = kotlin.math.abs(inferredPeriod - periodSec.toLong())
+            val remainingPenalty = kotlin.math.abs(remainingSec - periodSec.toLong())
+            buckets.add(BucketMatch(periodPenalty, remainingPenalty, exp, item))
         }
         if (buckets.isEmpty()) return null
-        val sortedBuckets = buckets.sortedWith(compareBy<Triple<Long, Long, JSONObject>> { it.first }.thenBy { it.second })
+        val sortedBuckets = buckets.sortedWith(
+            compareBy<BucketMatch> { it.periodPenalty }
+                .thenBy { it.remainingPenalty }
+                .thenBy { it.expSec }
+        )
 
-        for ((_, exp, bucket) in sortedBuckets) {
+        for ((_, _, exp, bucket) in sortedBuckets) {
             val dataArr = bucket.optJSONArray("data") ?: continue
             var sptMatch: DigitalInstrumentSelection? = null
             var nearestMatch: DigitalInstrumentSelection? = null
@@ -558,7 +613,10 @@ object IqOptionProtocolCodec {
             val currentMinute = nowEpochSec - (nowEpochSec % 60L)
             val secondsLeft = 60L - (nowEpochSec % 60L)
             val baseMinute = currentMinute + if (secondsLeft < 35L) 120L else 60L
-            val expired = baseMinute + (minutes - 1) * 60L
+            // IQ Option Turbo only exposes 5 slots (+1m..+5m from currentMinute).
+            // Cap at +300s so 5m trades stay within Turbo slot 5 instead of requesting invalid +6m.
+            val maxTurboSlot = currentMinute + 300L
+            val expired = min(baseMinute + (minutes - 1) * 60L, maxTurboSlot)
             return expired to optionTypeId
         }
         val slotStep = 900L
@@ -1099,6 +1157,9 @@ class IqOptionDirectClient(
     private var disconnectListener: ((String) -> Unit)? = null
 
     @Volatile
+    private var activeSubscribedCandleFilter: Pair<Int, Int>? = null
+
+    @Volatile
     var isConnected: Boolean = false
         private set
 
@@ -1415,7 +1476,8 @@ class IqOptionDirectClient(
             "candle-generated" -> {
                 val msg = frame.optJSONObject("msg") ?: return
                 val parsed = IqOptionProtocolCodec.parseCandleGeneratedTick(msg) ?: return
-                tickListener?.invoke(parsed.first, parsed.second, parsed.third)
+                val listener = tickListener ?: return
+                runCatching { listener.invoke(parsed.first, parsed.second, parsed.third) }
             }
         }
     }
@@ -1709,6 +1771,35 @@ class IqOptionDirectClient(
         }
     }
 
+    fun clearCandleSubscription() {
+        tickListener = null
+        disconnectListener = null
+        val prev = activeSubscribedCandleFilter
+        activeSubscribedCandleFilter = null
+        val ws = webSocket
+        if (prev != null && ws != null && isConnected) {
+            val unsubPayload = JSONObject()
+                .put("name", "unsubscribeMessage")
+                .put("request_id", "unsub_${UUID.randomUUID().toString().take(8)}")
+                .put(
+                    "msg",
+                    JSONObject()
+                        .put("name", "candle-generated")
+                        .put(
+                            "params",
+                            JSONObject().put(
+                                "routingFilters",
+                                JSONObject()
+                                    .put("active_id", prev.first)
+                                    .put("size", prev.second)
+                            )
+                        )
+                )
+                .toString()
+            runCatching { ws.send(unsubPayload) }
+        }
+    }
+
     fun subscribeLiveCandles(
         instrument: String,
         timeframeSec: Int,
@@ -1716,6 +1807,10 @@ class IqOptionDirectClient(
         onDisconnected: (String) -> Unit
     ) {
         val activeId = activeIdCache[instrument] ?: IqOptionProtocolCodec.PRIMARY_ACTIVE_IDS[instrument] ?: 1
+        val prev = activeSubscribedCandleFilter
+        if (prev != null && prev != (activeId to timeframeSec)) {
+            clearCandleSubscription()
+        }
         tickListener = { incomingActiveId, incomingSize, candle ->
             if (incomingActiveId == activeId && incomingSize == timeframeSec) {
                 onCandle(candle)
@@ -1723,6 +1818,7 @@ class IqOptionDirectClient(
         }
         disconnectListener = onDisconnected
         val ws = webSocket ?: return
+        activeSubscribedCandleFilter = activeId to timeframeSec
         val subPayload = JSONObject()
             .put("name", "subscribeMessage")
             .put("request_id", "sub_${UUID.randomUUID().toString().take(8)}")
@@ -1741,8 +1837,8 @@ class IqOptionDirectClient(
                     )
             )
             .toString()
-        ws.send(subPayload)
-        subscribePositionUpdates()
+        runCatching { ws.send(subPayload) }
+        runCatching { subscribePositionUpdates() }
     }
 
     suspend fun placePracticeOption(
@@ -1815,7 +1911,7 @@ class IqOptionDirectClient(
             val key = Triple(target.activeId, target.optionTypeId, target.profitPercent)
             if (!triedKeys.add(key)) continue
 
-            val effectiveExpirySec = if (target.optionTypeId == 1) max(expirySeconds, 360) else min(max(expirySeconds, 60), 300)
+            val effectiveExpirySec = if (target.optionTypeId == 1) max(expirySeconds, 600) else min(max(expirySeconds, 60), 300)
             val nowSec = serverNowEpochSec()
             val (expiredSec, optionTypeId) = IqOptionProtocolCodec.computeExpirationTimestamp(nowSec, effectiveExpirySec)
             val body = IqOptionProtocolCodec.buildOpenOptionBody(
@@ -2331,6 +2427,7 @@ class IqOptionDirectClient(
         currentSessionId = ""
         initSnapshot = null
         serverClockOffsetMs = 0L
+        activeSubscribedCandleFilter = null
         tickListener = null
         disconnectListener = null
         failPendingRequests("Disconnected")

@@ -12,8 +12,13 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertTextContains
 import androidx.test.core.app.ApplicationProvider
 import com.example.ui.AppNavigation
+import com.example.ui.components.CandlestickChartPanel
 import com.example.ui.theme.IQTradingTheme
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -642,5 +647,114 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("terminal_lazy_column")
       .performScrollToNode(hasTestTag("terminal_command_card"))
     composeTestRule.onNodeWithTag("terminal_command_card").assertExists()
+  }
+
+  @Test
+  fun `candlestick chart handles empty single and sub-18 candle counts without crashing`() {
+    val baseTs = 1_700_000_000_000L
+    val sample45 = (0 until 45).map { idx ->
+      val p = 1.0850 + (idx * 0.0001)
+      com.example.model.Candle(
+        timestampMillis = baseTs + idx * 60_000L,
+        open = p,
+        high = p + 0.0004,
+        low = p - 0.0003,
+        close = p + 0.00015,
+        volume = 100.0
+      )
+    }
+    val snap45 = com.example.engine.TechnicalAnalysisEngine.analyze(
+      sample45,
+      com.example.model.StrategyConfig()
+    )
+    var candlesState by mutableStateOf<List<com.example.model.Candle>>(emptyList())
+    var snapshotState by mutableStateOf<com.example.model.TechnicalSnapshot?>(null)
+
+    composeTestRule.setContent {
+      IQTradingTheme {
+        CandlestickChartPanel(
+          candles = candlesState,
+          snapshot = snapshotState,
+          decimals = 5
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    // Simulate race where 1 tick arrives while snapshot is still null or mismatched from prior instrument
+    candlesState = sample45.take(1)
+    snapshotState = snap45
+    composeTestRule.waitForIdle()
+
+    candlesState = sample45.take(5)
+    snapshotState = null
+    composeTestRule.waitForIdle()
+
+    candlesState = sample45.take(17)
+    composeTestRule.waitForIdle()
+
+    candlesState = sample45.take(18)
+    composeTestRule.waitForIdle()
+
+    candlesState = sample45
+    snapshotState = snap45
+    composeTestRule.waitForIdle()
+
+    candlesState = emptyList()
+    composeTestRule.waitForIdle()
+  }
+
+  @Test
+  fun `rapid instrument switching and 1m 5m 15m expiry selection update active expiry and trade timeframe without crash`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    composeTestRule.setContent {
+      IQTradingTheme {
+        AppNavigation()
+      }
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("auth_quick_demo_button").performScrollTo().performClick()
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      composeTestRule.onAllNodesWithTag("terminal_tab_trade").fetchSemanticsNodes().isNotEmpty()
+    }
+
+    // Rapidly switch instruments across pairs without waiting long — must never crash
+    listOf(
+      "instrument_GBP_USD",
+      "instrument_USD_JPY",
+      "instrument_XAU_USD",
+      "instrument_BTC_USD",
+      "instrument_EUR_USD"
+    ).forEach { tag ->
+      composeTestRule.onNodeWithTag(tag).performScrollTo().performClick()
+      org.robolectric.shadows.ShadowLooper.shadowMainLooper()
+        .idleFor(50, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
+    composeTestRule.waitUntil(timeoutMillis = 6_000L) {
+      org.robolectric.shadows.ShadowLooper.shadowMainLooper()
+        .idleFor(200, java.util.concurrent.TimeUnit.MILLISECONDS)
+      composeTestRule.onAllNodesWithTag("active_expiry_label").fetchSemanticsNodes().isNotEmpty()
+    }
+
+    // Switching from BLITZ to 5m / 15m must unlock expiry instead of staying stuck at 30s / 1m
+    composeTestRule.onNodeWithTag("mode_BLITZ").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("active_expiry_label").assertTextContains("30s", substring = true)
+
+    composeTestRule.onNodeWithTag("timeframe_5m").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("active_expiry_label").assertTextContains("5m", substring = true)
+
+    composeTestRule.onNodeWithTag("mode_DIGITAL").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("timeframe_5m").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("active_expiry_label").assertTextContains("5m", substring = true)
+
+    composeTestRule.onNodeWithTag("mode_FUTURE").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("timeframe_15m").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("active_expiry_label").assertTextContains("15m", substring = true)
   }
 }

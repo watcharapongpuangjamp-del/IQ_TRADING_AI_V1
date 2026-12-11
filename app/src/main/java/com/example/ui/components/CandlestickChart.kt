@@ -160,12 +160,14 @@ fun CandlestickChartPanel(
                 )
             }
         } else {
-            val clampedVisible = visibleCount.roundToInt().coerceIn(18, min(90, candles.size))
+            val maxVisible = min(90, candles.size).coerceAtLeast(1)
+            val minVisible = min(18, maxVisible)
+            val clampedVisible = visibleCount.roundToInt().coerceIn(minVisible, maxVisible)
             val maxOffset = (candles.size - clampedVisible).coerceAtLeast(0)
             val offsetInt = panOffsetCandles.roundToInt().coerceIn(0, maxOffset)
             val endIndex = candles.size - offsetInt
-            val startIndex = (endIndex - clampedVisible).coerceAtLeast(0)
-            val windowCandles = candles.subList(startIndex, endIndex)
+            val startIndex = (endIndex - clampedVisible).coerceIn(0, endIndex)
+            val windowCandles = if (startIndex < endIndex) candles.subList(startIndex, endIndex) else emptyList()
             val lastClose = candles.last().close
 
             Box(
@@ -175,9 +177,10 @@ fun CandlestickChartPanel(
                     .clip(RoundedCornerShape(10.dp))
                     .background(tradingColors.surfaceCanvas)
                     .pointerInput(candles.size) {
+                        val minZoom = min(18f, max(1f, candles.size.toFloat()))
                         detectTransformGestures { _, pan, zoom, _ ->
                             if (zoom != 1f) {
-                                visibleCount = (visibleCount / zoom).coerceIn(18f, 90f)
+                                visibleCount = (visibleCount / zoom).coerceIn(minZoom, 90f)
                             }
                             if (abs(pan.x) > 0.5f) {
                                 panOffsetCandles = (panOffsetCandles + pan.x / 18f)
@@ -189,18 +192,25 @@ fun CandlestickChartPanel(
                 Canvas(modifier = Modifier.fillMaxSize().padding(vertical = 8.dp, horizontal = 6.dp)) {
                     val w = size.width
                     val h = size.height
-                    if (windowCandles.isEmpty() || w <= 0f || h <= 0f) return@Canvas
+                    if (windowCandles.isEmpty() || startIndex >= endIndex || w <= 0f || h <= 0f) return@Canvas
 
                     var minPrice = windowCandles.minOf { it.low }
                     var maxPrice = windowCandles.maxOf { it.high }
 
-                    if (showBollinger && snapshot != null && snapshot.bbUpperSeries.size == candles.size) {
+                    if (showBollinger && snapshot != null &&
+                        snapshot.bbUpperSeries.size == candles.size &&
+                        snapshot.bbLowerSeries.size == candles.size &&
+                        endIndex <= snapshot.bbUpperSeries.size
+                    ) {
                         val bbUp = snapshot.bbUpperSeries.subList(startIndex, endIndex)
                         val bbLow = snapshot.bbLowerSeries.subList(startIndex, endIndex)
                         minPrice = min(minPrice, bbLow.minOrNull() ?: minPrice)
                         maxPrice = max(maxPrice, bbUp.maxOrNull() ?: maxPrice)
                     }
-                    if (showVwap && snapshot != null && snapshot.vwapSeries.size == candles.size) {
+                    if (showVwap && snapshot != null &&
+                        snapshot.vwapSeries.size == candles.size &&
+                        endIndex <= snapshot.vwapSeries.size
+                    ) {
                         val vwapSlice = snapshot.vwapSeries.subList(startIndex, endIndex)
                         minPrice = min(minPrice, vwapSlice.minOrNull() ?: minPrice)
                         maxPrice = max(maxPrice, vwapSlice.maxOrNull() ?: maxPrice)
@@ -255,7 +265,11 @@ fun CandlestickChartPanel(
                     val bodyWidth = (stepX * 0.58f).coerceIn(3f, 16f)
 
                     // Bollinger Bands Envelope
-                    if (showBollinger && snapshot != null && snapshot.bbUpperSeries.size == candles.size) {
+                    if (showBollinger && snapshot != null &&
+                        snapshot.bbUpperSeries.size == candles.size &&
+                        snapshot.bbLowerSeries.size == candles.size &&
+                        endIndex <= snapshot.bbUpperSeries.size
+                    ) {
                         val upSlice = snapshot.bbUpperSeries.subList(startIndex, endIndex)
                         val lowSlice = snapshot.bbLowerSeries.subList(startIndex, endIndex)
                         val upPath = Path()
@@ -309,7 +323,11 @@ fun CandlestickChartPanel(
                     }
 
                     // EMA Fast & Slow curves
-                    if (showEma && snapshot != null && snapshot.emaFastSeries.size == candles.size) {
+                    if (showEma && snapshot != null &&
+                        snapshot.emaFastSeries.size == candles.size &&
+                        snapshot.emaSlowSeries.size == candles.size &&
+                        endIndex <= snapshot.emaFastSeries.size
+                    ) {
                         val fastSlice = snapshot.emaFastSeries.subList(startIndex, endIndex)
                         val slowSlice = snapshot.emaSlowSeries.subList(startIndex, endIndex)
                         val fastPath = Path()
@@ -329,7 +347,10 @@ fun CandlestickChartPanel(
                     }
 
                     // VWAP overlay curve
-                    if (showVwap && snapshot != null && snapshot.vwapSeries.size == candles.size) {
+                    if (showVwap && snapshot != null &&
+                        snapshot.vwapSeries.size == candles.size &&
+                        endIndex <= snapshot.vwapSeries.size
+                    ) {
                         val vwapSlice = snapshot.vwapSeries.subList(startIndex, endIndex)
                         val vwapPath = Path()
                         vwapSlice.forEachIndexed { idx, v ->
@@ -385,12 +406,13 @@ fun CandlestickChartPanel(
                 Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 6.dp)) {
                     val w = size.width
                     val h = size.height
-                    if (snapshot == null || w <= 0f || h <= 0f) return@Canvas
+                    if (snapshot == null || startIndex >= endIndex || w <= 0f || h <= 0f) return@Canvas
 
                     when (subPanel) {
                         SubPanelIndicator.RSI -> {
-                            if (snapshot.rsiSeries.size != candles.size) return@Canvas
+                            if (snapshot.rsiSeries.size != candles.size || endIndex > snapshot.rsiSeries.size) return@Canvas
                             val slice = snapshot.rsiSeries.subList(startIndex, endIndex)
+                            if (slice.isEmpty()) return@Canvas
                             val y70 = h * (1f - 0.70f)
                             val y30 = h * (1f - 0.30f)
                             drawLine(
@@ -418,8 +440,9 @@ fun CandlestickChartPanel(
                         }
 
                         SubPanelIndicator.MACD -> {
-                            if (snapshot.macdHistSeries.size != candles.size) return@Canvas
+                            if (snapshot.macdHistSeries.size != candles.size || endIndex > snapshot.macdHistSeries.size) return@Canvas
                             val slice = snapshot.macdHistSeries.subList(startIndex, endIndex)
+                            if (slice.isEmpty()) return@Canvas
                             val maxAbs = slice.maxOfOrNull { abs(it) }?.coerceAtLeast(1e-9) ?: 1.0
                             val zeroY = h / 2f
                             drawLine(
@@ -444,11 +467,15 @@ fun CandlestickChartPanel(
                         }
 
                         SubPanelIndicator.STOCHASTIC -> {
-                            if (snapshot.stochKSeries.size != candles.size || snapshot.stochDSeries.size != candles.size) {
+                            if (snapshot.stochKSeries.size != candles.size ||
+                                snapshot.stochDSeries.size != candles.size ||
+                                endIndex > snapshot.stochKSeries.size
+                            ) {
                                 return@Canvas
                             }
                             val kSlice = snapshot.stochKSeries.subList(startIndex, endIndex)
                             val dSlice = snapshot.stochDSeries.subList(startIndex, endIndex)
+                            if (kSlice.isEmpty() || dSlice.isEmpty()) return@Canvas
                             val y80 = h * (1f - 0.80f)
                             val y20 = h * (1f - 0.20f)
                             drawLine(

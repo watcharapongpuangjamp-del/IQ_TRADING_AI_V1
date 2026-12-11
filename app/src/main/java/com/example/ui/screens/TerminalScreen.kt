@@ -65,6 +65,7 @@ fun TerminalScreen(
     riskPolicy: RiskPolicy,
     backendConnected: Boolean,
     onSelectInstrument: (String) -> Unit,
+    onAddCustomInstrument: (String) -> Unit = {},
     onSelectTimeframe: (Timeframe) -> Unit,
     onSelectTradingInvestmentMode: (TradingInvestmentMode) -> Unit = {},
     onToggleAutoTrade: (Boolean) -> Unit,
@@ -202,7 +203,8 @@ fun TerminalScreen(
                             onSelectTradingInvestmentMode = onSelectTradingInvestmentMode,
                             onSelectInstrument = onSelectInstrument,
                             onSelectTimeframe = onSelectTimeframe,
-                            onOpenAiTab = { selectedTab = TerminalCategoryTab.AI_ANALYSIS }
+                            onOpenAiTab = { selectedTab = TerminalCategoryTab.AI_ANALYSIS },
+                            onAddCustomInstrument = onAddCustomInstrument
                         )
                     }
 

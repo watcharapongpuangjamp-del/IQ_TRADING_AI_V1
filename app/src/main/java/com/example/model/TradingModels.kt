@@ -468,7 +468,9 @@ data class ActiveSettlementWatch(
     val expiresAtEpochSec: Long,
     val remainingSec: Long,
     val phase: SettlementWatchPhase = SettlementWatchPhase.WAITING_EXPIRY,
-    val attemptNumber: Int = 0
+    val attemptNumber: Int = 0,
+    val timeframeCode: String = "1m",
+    val totalExpirySec: Int = 60
 )
 
 data class IntegrationSettings(
@@ -502,7 +504,7 @@ data class InstrumentSpec(
     val decimals: Int
 )
 
-val SUPPORTED_INSTRUMENTS = listOf(
+val SUPPORTED_INSTRUMENTS = mutableListOf(
     InstrumentSpec("EUR/USD", "Forex", 1.08450, 0.00045, 0.85, 5),
     InstrumentSpec("EUR/USD-OTC", "OTC", 1.08450, 0.00050, 0.87, 5),
     InstrumentSpec("GBP/USD", "Forex", 1.26820, 0.00060, 0.84, 5),

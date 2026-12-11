@@ -104,6 +104,7 @@ import com.example.security.SecretRedactor
 import com.example.security.SecureCredentialVault
 import com.example.ui.notifications.TradingNotificationHelper
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -120,6 +121,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -203,7 +205,9 @@ class TradingViewModel(
         val entryPrice: Double,
         val expiresAtSec: Long,
         val activeId: Int = 0,
-        val timeframeSec: Int = 60
+        val timeframeSec: Int = 60,
+        val timeframeCode: String = "1m",
+        val totalExpirySec: Int = 60
     )
 
     private val simEngine = MarketSimulationEngine()
@@ -390,6 +394,8 @@ class TradingViewModel(
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), LiveReadinessReport())
 
     private var marketFeedJob: Job? = null
+    private var autoBacktestGateJob: Job? = null
+    private val marketStreamGeneration = AtomicLong(0L)
     private var localReplayBuffer: List<Candle> = emptyList()
     private var wsTickCounter = 0
     private var autoCycleCounter = 0
@@ -580,180 +586,285 @@ class TradingViewModel(
     }
 
     fun selectInstrument(symbol: String) {
+        iqOptionClient.clearCandleSubscription()
+        backendClient.disconnectTickStream()
+        autoBacktestGateJob?.cancel()
         _terminalState.update {
             it.copy(
                 selectedInstrument = symbol,
                 candles = emptyList(),
+                technicalSnapshot = null,
+                signalAnalysis = null,
+                dataQuality = null,
                 replayState = null,
                 executionStage = ExecutionStage.IDLE,
                 lastOrderFeedback = null
             )
         }
         viewModelScope.launch {
-            val current = activeStrategy()
-            if (current.instrument != symbol) {
-                localRepository.saveStrategy(current.copy(instrument = symbol))
+            runCatching {
+                val current = activeStrategy()
+                if (current.instrument != symbol) {
+                    localRepository.saveStrategy(current.copy(instrument = symbol))
+                }
             }
         }
         startMarketStream()
     }
 
+    fun addCustomInstrument(rawSymbol: String, category: String = "Custom", payout: Double = 0.85): Boolean {
+        val clean = rawSymbol.trim().uppercase()
+        if (clean.isBlank()) {
+            _snackbarMessage.value = "กรุณากรอกชื่อคู่สินทรัพย์ (เช่น AAPL, TSLA, BTC/EUR)"
+            return false
+        }
+        val exists = SUPPORTED_INSTRUMENTS.any { it.symbol.equals(clean, ignoreCase = true) }
+        if (!exists) {
+            SUPPORTED_INSTRUMENTS.add(
+                com.example.model.InstrumentSpec(
+                    symbol = clean,
+                    category = category.ifBlank { "Custom" },
+                    basePrice = 100.0,
+                    volatility = 0.001,
+                    payoutRate = payout.coerceIn(0.5, 0.98),
+                    decimals = if (clean.contains("JPY") || clean.contains("BTC") || clean.contains("XAU")) 2 else 5
+                )
+            )
+        }
+        selectInstrument(clean)
+        _snackbarMessage.value = "เพิ่มและเลือกคู่สินทรัพย์ '$clean' เรียบร้อยแล้ว"
+        return true
+    }
+
     fun selectTimeframe(timeframe: Timeframe) {
+        iqOptionClient.clearCandleSubscription()
+        backendClient.disconnectTickStream()
+        autoBacktestGateJob?.cancel()
+        val prevMode = _terminalState.value.tradingInvestmentMode
+        val resolvedMode = when {
+            prevMode == TradingInvestmentMode.BLITZ && timeframe != Timeframe.M1 -> TradingInvestmentMode.BINARY
+            prevMode == TradingInvestmentMode.FUTURE && timeframe != Timeframe.M15 -> TradingInvestmentMode.BINARY
+            else -> prevMode
+        }
+        val targetExpiry = if (resolvedMode == TradingInvestmentMode.BLITZ) 30 else timeframe.defaultExpirySec
         _terminalState.update {
             it.copy(
                 selectedTimeframe = timeframe,
+                tradingInvestmentMode = resolvedMode,
                 candles = emptyList(),
+                technicalSnapshot = null,
+                signalAnalysis = null,
+                dataQuality = null,
                 replayState = null,
                 executionStage = ExecutionStage.IDLE,
                 lastOrderFeedback = null
             )
         }
         viewModelScope.launch {
-            val current = activeStrategy()
-            if (current.timeframe != timeframe.code || current.expirySeconds != timeframe.defaultExpirySec) {
-                localRepository.saveStrategy(
-                    current.copy(
-                        timeframe = timeframe.code,
-                        expirySeconds = timeframe.defaultExpirySec
+            runCatching {
+                val current = activeStrategy()
+                if (current.timeframe != timeframe.code || current.expirySeconds != targetExpiry) {
+                    localRepository.saveStrategy(
+                        current.copy(
+                            timeframe = timeframe.code,
+                            expirySeconds = targetExpiry
+                        )
                     )
-                )
+                }
             }
+        }
+        if (resolvedMode != prevMode) {
+            _snackbarMessage.value = "ปรับเป็นโหมด ${resolvedMode.labelTh} • อายุสัญญา ${timeframe.code}"
         }
         startMarketStream()
     }
 
     fun selectTradingInvestmentMode(mode: TradingInvestmentMode) {
-        _terminalState.update { it.copy(tradingInvestmentMode = mode) }
-        viewModelScope.launch {
-            val current = activeStrategy()
-            val newExpiry = when (mode) {
-                TradingInvestmentMode.BLITZ -> 30
-                TradingInvestmentMode.BINARY -> 60
-                TradingInvestmentMode.DIGITAL -> 300
-                TradingInvestmentMode.FUTURE -> 900
-            }
-            localRepository.saveStrategy(current.copy(expirySeconds = newExpiry))
+        val currentTf = _terminalState.value.selectedTimeframe
+        val nextTf = when (mode) {
+            TradingInvestmentMode.BLITZ -> Timeframe.M1
+            TradingInvestmentMode.BINARY -> currentTf
+            TradingInvestmentMode.DIGITAL -> if (currentTf == Timeframe.M1) Timeframe.M5 else currentTf
+            TradingInvestmentMode.FUTURE -> Timeframe.M15
         }
-        _snackbarMessage.value = "เปลี่ยนโหมดการลงทุนเป็น ${mode.labelTh} แล้ว"
+        val newExpiry = when (mode) {
+            TradingInvestmentMode.BLITZ -> 30
+            TradingInvestmentMode.BINARY -> nextTf.defaultExpirySec
+            TradingInvestmentMode.DIGITAL -> nextTf.defaultExpirySec
+            TradingInvestmentMode.FUTURE -> maxOf(nextTf.defaultExpirySec, 900)
+        }
+        val tfChanged = nextTf != currentTf
+        _terminalState.update {
+            it.copy(
+                tradingInvestmentMode = mode,
+                selectedTimeframe = nextTf,
+                candles = if (tfChanged) emptyList() else it.candles
+            )
+        }
+        viewModelScope.launch {
+            runCatching {
+                val current = activeStrategy()
+                localRepository.saveStrategy(
+                    current.copy(
+                        timeframe = nextTf.code,
+                        expirySeconds = newExpiry
+                    )
+                )
+            }
+        }
+        _snackbarMessage.value = "เปลี่ยนโหมดการลงทุนเป็น ${mode.labelTh} (${nextTf.code}) แล้ว"
+        if (tfChanged) {
+            startMarketStream()
+        }
     }
 
     private fun startMarketStream() {
+        val streamGen = marketStreamGeneration.incrementAndGet()
         marketFeedJob?.cancel()
+        iqOptionClient.clearCandleSubscription()
         backendClient.disconnectTickStream()
 
         marketFeedJob = viewModelScope.launch {
             val instrument = _terminalState.value.selectedInstrument
             val tf = _terminalState.value.selectedTimeframe
-            val settings = integrationSettings.value
-            val token = credentialVault.getBackendToken()
-            val currentSession = practiceSession.value
+            try {
+                val settings = integrationSettings.value
+                val token = credentialVault.getBackendToken()
+                val currentSession = practiceSession.value
 
-            if (currentSession.connectionMode == PracticeConnectionMode.IQ_OPTION_DIRECT &&
-                currentSession.isAuthenticated
-            ) {
-                if (!iqOptionClient.isConnected) {
-                    val reconn = iqOptionClient.reconnectWithSavedCredentials(
-                        savedSsid = credentialVault.getIqOptionSsid(),
-                        email = currentSession.email,
-                        savedPassword = credentialVault.getPracticePassword()
-                    )
-                    if (reconn is IqOptionAuthOutcome.Success) {
-                        localRepository.updateUserBalanceAndMode(
-                            userId = currentUserId,
-                            newBalance = reconn.balanceInfo.amount,
-                            mode = ExecutionMode.SIMULATION,
-                            markSavedTimestamp = true
+                if (currentSession.connectionMode == PracticeConnectionMode.IQ_OPTION_DIRECT &&
+                    currentSession.isAuthenticated
+                ) {
+                    if (!iqOptionClient.isConnected) {
+                        val reconn = iqOptionClient.reconnectWithSavedCredentials(
+                            savedSsid = credentialVault.getIqOptionSsid(),
+                            email = currentSession.email,
+                            savedPassword = credentialVault.getPracticePassword()
                         )
-                        _livePracticeSession.update { s ->
-                            (s ?: currentSession).copy(
-                                connected = true,
-                                practiceBalance = reconn.balanceInfo.amount,
-                                practiceBalanceId = reconn.balanceInfo.balanceId,
-                                currency = reconn.balanceInfo.currency,
-                                latencyMs = reconn.latencyMs,
-                                sessionId = reconn.sessionId,
-                                isRealBrokerSession = true,
-                                statusDetail = "เชื่อมต่อ IQ Option Practice สำเร็จ (#${reconn.balanceInfo.balanceId})"
+                        if (streamGen != marketStreamGeneration.get()) return@launch
+                        if (reconn is IqOptionAuthOutcome.Success) {
+                            localRepository.updateUserBalanceAndMode(
+                                userId = currentUserId,
+                                newBalance = reconn.balanceInfo.amount,
+                                mode = ExecutionMode.SIMULATION,
+                                markSavedTimestamp = true
                             )
+                            _livePracticeSession.update { s ->
+                                (s ?: currentSession).copy(
+                                    connected = true,
+                                    practiceBalance = reconn.balanceInfo.amount,
+                                    practiceBalanceId = reconn.balanceInfo.balanceId,
+                                    currency = reconn.balanceInfo.currency,
+                                    latencyMs = reconn.latencyMs,
+                                    sessionId = reconn.sessionId,
+                                    isRealBrokerSession = true,
+                                    statusDetail = "เชื่อมต่อ IQ Option Practice สำเร็จ (#${reconn.balanceInfo.balanceId})"
+                                )
+                            }
+                            reconcileUnresolvedIqOrdersInternal(autoTrigger = true)
                         }
-                        reconcileUnresolvedIqOrdersInternal(autoTrigger = true)
                     }
                 }
-            }
 
-            if (currentSession.connectionMode == PracticeConnectionMode.IQ_OPTION_DIRECT &&
-                currentSession.isAuthenticated &&
-                iqOptionClient.isConnected
-            ) {
-                val iqCandlesRes = iqOptionClient.fetchCandles(instrument, tf.defaultExpirySec, 120)
-                if (iqCandlesRes.isSuccess) {
-                    val iqCandles = iqCandlesRes.getOrThrow()
-                    if (iqCandles.size >= 20) {
-                        var lastIqTickAtMs = System.currentTimeMillis()
-                        val activeLabel = iqOptionClient.resolvedActiveLabel(instrument)
-                        localRepository.cacheCandles(instrument, tf.code, iqCandles)
-                        applyAnalysis(iqCandles, StreamTransportMode.IQ_OPTION_WS, null)
-                        _livePracticeSession.update {
-                            it?.copy(
-                                connected = true,
-                                marketPrice = iqCandles.last().close,
-                                isRealBrokerSession = true,
-                                statusDetail = "IQ Option WS เชื่อมต่อตลาด $activeLabel แล้ว"
-                            )
-                        }
-                        _terminalState.update {
-                            it.copy(
-                                wsState = WebSocketConnectionState(
-                                    marketConnected = true,
-                                    signalConnected = false,
-                                    systemConnected = false,
-                                    reconnectAttempt = 0,
-                                    isFallbackPolling = false,
-                                    lastError = null
+                if (streamGen != marketStreamGeneration.get()) return@launch
+
+                if (currentSession.connectionMode == PracticeConnectionMode.IQ_OPTION_DIRECT &&
+                    currentSession.isAuthenticated &&
+                    iqOptionClient.isConnected
+                ) {
+                    val iqCandlesRes = iqOptionClient.fetchCandles(instrument, tf.defaultExpirySec, 120)
+                    if (streamGen != marketStreamGeneration.get()) return@launch
+                    if (iqCandlesRes.isSuccess) {
+                        val iqCandles = iqCandlesRes.getOrThrow()
+                        if (iqCandles.size >= 20) {
+                            var lastIqTickAtMs = System.currentTimeMillis()
+                            val activeLabel = iqOptionClient.resolvedActiveLabel(instrument)
+                            localRepository.cacheCandles(instrument, tf.code, iqCandles)
+                            if (streamGen != marketStreamGeneration.get()) return@launch
+                            applyAnalysis(iqCandles, StreamTransportMode.IQ_OPTION_WS, null)
+                            _livePracticeSession.update {
+                                it?.copy(
+                                    connected = true,
+                                    marketPrice = iqCandles.last().close,
+                                    isRealBrokerSession = true,
+                                    statusDetail = "IQ Option WS เชื่อมต่อตลาด $activeLabel แล้ว"
                                 )
-                            )
-                        }
-                        fun attachIqCandleSubscription() {
-                            iqOptionClient.subscribeLiveCandles(
-                                instrument = instrument,
-                                timeframeSec = tf.defaultExpirySec,
-                                onCandle = { incoming ->
-                                    if (_terminalState.value.replayState?.active == true) return@subscribeLiveCandles
-                                    lastIqTickAtMs = System.currentTimeMillis()
-                                    val updated = mergeCandleTick(_terminalState.value.candles, incoming)
-                                    viewModelScope.launch {
-                                        applyAnalysis(updated, StreamTransportMode.IQ_OPTION_WS, null)
-                                        _livePracticeSession.update { s ->
-                                            s?.copy(connected = true, marketPrice = incoming.close)
+                            }
+                            _terminalState.update {
+                                it.copy(
+                                    wsState = WebSocketConnectionState(
+                                        marketConnected = true,
+                                        signalConnected = false,
+                                        systemConnected = false,
+                                        reconnectAttempt = 0,
+                                        isFallbackPolling = false,
+                                        lastError = null
+                                    )
+                                )
+                            }
+                            fun attachIqCandleSubscription() {
+                                if (streamGen != marketStreamGeneration.get()) return
+                                iqOptionClient.subscribeLiveCandles(
+                                    instrument = instrument,
+                                    timeframeSec = tf.defaultExpirySec,
+                                    onCandle = { incoming ->
+                                        if (streamGen != marketStreamGeneration.get()) return@subscribeLiveCandles
+                                        val snapState = _terminalState.value
+                                        if (snapState.replayState?.active == true) return@subscribeLiveCandles
+                                        if (snapState.selectedInstrument != instrument || snapState.selectedTimeframe != tf) {
+                                            return@subscribeLiveCandles
                                         }
-                                        maybeRunAutoTradeCycle()
-                                    }
-                                },
-                                onDisconnected = { reason ->
-                                    _terminalState.update {
-                                        it.copy(
-                                            wsState = it.wsState.copy(
-                                                marketConnected = false,
-                                                lastError = reason
+                                        lastIqTickAtMs = System.currentTimeMillis()
+                                        viewModelScope.launch {
+                                            if (streamGen != marketStreamGeneration.get()) return@launch
+                                            try {
+                                                val latestState = _terminalState.value
+                                                if (latestState.selectedInstrument != instrument || latestState.selectedTimeframe != tf) {
+                                                    return@launch
+                                                }
+                                                val baseCandles = latestState.candles
+                                                if (baseCandles.isEmpty()) return@launch
+                                                val updated = mergeCandleTick(baseCandles, incoming)
+                                                applyAnalysis(updated, StreamTransportMode.IQ_OPTION_WS, null)
+                                                _livePracticeSession.update { s ->
+                                                    s?.copy(connected = true, marketPrice = incoming.close)
+                                                }
+                                                maybeRunAutoTradeCycle()
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (t: Throwable) {
+                                                Log.e(TAG, "IQ tick update error for $instrument", t)
+                                                recordRuntimeEvent("STREAM", "Tick error ($instrument): ${t.localizedMessage}", isAlert = true)
+                                            }
+                                        }
+                                    },
+                                    onDisconnected = { reason ->
+                                        if (streamGen != marketStreamGeneration.get()) return@subscribeLiveCandles
+                                        _terminalState.update {
+                                            it.copy(
+                                                wsState = it.wsState.copy(
+                                                    marketConnected = false,
+                                                    lastError = reason
+                                                )
                                             )
-                                        )
+                                        }
+                                        _livePracticeSession.update { s ->
+                                            s?.copy(
+                                                connected = false,
+                                                statusDetail = "IQ Option WS ขาดการเชื่อมต่อ: $reason"
+                                            )
+                                        }
                                     }
-                                    _livePracticeSession.update { s ->
-                                        s?.copy(
-                                            connected = false,
-                                            statusDetail = "IQ Option WS ขาดการเชื่อมต่อ: $reason"
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                        attachIqCandleSubscription()
-                        reconcileUnresolvedIqOrdersInternal(autoTrigger = true)
+                                )
+                            }
+                            attachIqCandleSubscription()
+                            reconcileUnresolvedIqOrdersInternal(autoTrigger = true)
 
                         // Keep IQ Option live session healthy: heartbeat, reconnect, fallback candle refresh, auto-reconcile & auto-trade loop
                         var iqLoopCycle = 0
-                        while (viewModelScope.isActive) {
+                        while (viewModelScope.isActive && streamGen == marketStreamGeneration.get()) {
                             delay(2000L)
+                            if (streamGen != marketStreamGeneration.get()) break
                             val latestSession = practiceSession.value
                             if (latestSession.connectionMode != PracticeConnectionMode.IQ_OPTION_DIRECT ||
                                 !latestSession.isAuthenticated
@@ -769,12 +880,15 @@ class TradingViewModel(
                                     email = latestSession.email,
                                     savedPassword = credentialVault.getPracticePassword()
                                 )
+                                if (streamGen != marketStreamGeneration.get()) break
                                 if (reconn is IqOptionAuthOutcome.Success) {
                                     lastIqTickAtMs = System.currentTimeMillis()
                                     attachIqCandleSubscription()
                                     val refreshedCandles = iqOptionClient.fetchCandles(instrument, tf.defaultExpirySec, 120).getOrNull()
+                                    if (streamGen != marketStreamGeneration.get()) break
                                     if (refreshedCandles != null && refreshedCandles.size >= 20) {
                                         localRepository.cacheCandles(instrument, tf.code, refreshedCandles)
+                                        if (streamGen != marketStreamGeneration.get()) break
                                         applyAnalysis(refreshedCandles, StreamTransportMode.IQ_OPTION_WS, null)
                                     }
                                     _livePracticeSession.update { s ->
@@ -801,9 +915,11 @@ class TradingViewModel(
                                 }
                                 if (System.currentTimeMillis() - lastIqTickAtMs >= 10_000L) {
                                     val refreshedCandles = iqOptionClient.fetchCandles(instrument, tf.defaultExpirySec, 120).getOrNull()
+                                    if (streamGen != marketStreamGeneration.get()) break
                                     if (refreshedCandles != null && refreshedCandles.size >= 20) {
                                         lastIqTickAtMs = System.currentTimeMillis()
                                         localRepository.cacheCandles(instrument, tf.code, refreshedCandles)
+                                        if (streamGen != marketStreamGeneration.get()) break
                                         applyAnalysis(refreshedCandles, StreamTransportMode.IQ_OPTION_WS, null)
                                         _livePracticeSession.update { s ->
                                             s?.copy(connected = true, marketPrice = refreshedCandles.last().close)
@@ -818,6 +934,7 @@ class TradingViewModel(
                                     verifyRecentIqTradesAgainstBroker(lookbackHours = 4L, silentIfUnchanged = true)
                                 }
                             }
+                            if (streamGen != marketStreamGeneration.get()) return@launch
                             maybeRunAutoTradeCycle()
                         }
                         return@launch
@@ -831,12 +948,15 @@ class TradingViewModel(
                 }
             }
 
+            if (streamGen != marketStreamGeneration.get()) return@launch
+
             var candles = simEngine.generateInitialCandles(instrument, tf.defaultExpirySec, 120)
             var transport = StreamTransportMode.LOCAL_SIMULATION
             var remoteIntel: MarketIntelligenceResponseDto? = null
 
             if (backendClient.isValidHttpUrl(settings.backendBaseUrl)) {
                 val health = backendClient.checkHealth(settings.backendBaseUrl, token)
+                if (streamGen != marketStreamGeneration.get()) return@launch
                 _backendHealth.value = health
                 if (health.connected) {
                     transport = StreamTransportMode.FASTAPI_REST
@@ -847,17 +967,21 @@ class TradingViewModel(
                     refreshBackendExecutionState(settings.backendBaseUrl, token)
                     backendClient.fetchStrategyModules(settings.backendBaseUrl, token, instrument, tf.code, currentUserId)
                         .onSuccess { report ->
-                            _terminalState.update {
-                                it.copy(
-                                    strategyReport = report,
-                                    autoSelectStrategy = report.autoSelected
-                                )
+                            if (streamGen == marketStreamGeneration.get()) {
+                                _terminalState.update {
+                                    it.copy(
+                                        strategyReport = report,
+                                        autoSelectStrategy = report.autoSelected
+                                    )
+                                }
                             }
                         }
                 }
             }
 
+            if (streamGen != marketStreamGeneration.get()) return@launch
             localRepository.cacheCandles(instrument, tf.code, candles)
+            if (streamGen != marketStreamGeneration.get()) return@launch
             applyAnalysis(candles, transport, remoteIntel)
 
             val wsUrl = backendClient.resolveWebSocketUrl(
@@ -874,7 +998,8 @@ class TradingViewModel(
                     explicitWsUrl = settings.backendWsUrl,
                     token = token,
                     instrument = instrument,
-                    tf = tf
+                    tf = tf,
+                    streamGen = streamGen
                 )
             } else {
                 _terminalState.update {
@@ -888,7 +1013,22 @@ class TradingViewModel(
                         )
                     )
                 }
-                runLocalSimulationLoop()
+                runLocalSimulationLoop(streamGen)
+            }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.e(TAG, "Market stream loop error ($instrument/${tf.code})", t)
+                if (streamGen == marketStreamGeneration.get()) {
+                    val safeErr = SecretRedactor.redact(t.localizedMessage).ifBlank { "เกิดข้อผิดพลาดระหว่างเชื่อมต่อกราฟ" }
+                    recordRuntimeEvent("STREAM", "Stream error ($instrument/${tf.code}): $safeErr", isAlert = true)
+                    _terminalState.update {
+                        it.copy(
+                            wsState = it.wsState.copy(marketConnected = false, lastError = safeErr)
+                        )
+                    }
+                    _snackbarMessage.value = "โหลดข้อมูลตลาด $instrument ไม่สำเร็จ: $safeErr"
+                }
             }
         }
     }
@@ -899,7 +1039,8 @@ class TradingViewModel(
         explicitWsUrl: String,
         token: String?,
         instrument: String,
-        tf: Timeframe
+        tf: Timeframe,
+        streamGen: Long
     ) {
         var wsFailed = false
         var reconnectAttempt = 0
@@ -914,7 +1055,7 @@ class TradingViewModel(
             channelPath = "/ws/system"
         )
 
-        while (viewModelScope.isActive && reconnectAttempt <= 3) {
+        while (viewModelScope.isActive && streamGen == marketStreamGeneration.get() && reconnectAttempt <= 3) {
             wsFailed = false
             _terminalState.update {
                 it.copy(
@@ -929,6 +1070,7 @@ class TradingViewModel(
                 wsUrl = wsUrl,
                 bearerToken = token,
                 onOpen = {
+                    if (streamGen != marketStreamGeneration.get()) return@connectTickStream
                     reconnectAttempt = 0
                     _terminalState.update {
                         it.copy(
@@ -943,20 +1085,29 @@ class TradingViewModel(
                     }
                 },
                 onTick = { tick ->
-                    if (_terminalState.value.replayState?.active == true) return@connectTickStream
+                    if (streamGen != marketStreamGeneration.get()) return@connectTickStream
+                    val snapState = _terminalState.value
+                    if (snapState.replayState?.active == true) return@connectTickStream
+                    if (snapState.selectedInstrument != instrument || snapState.selectedTimeframe != tf) {
+                        return@connectTickStream
+                    }
                     val incoming = tick.candle?.toDomain() ?: return@connectTickStream
-                    val current = _terminalState.value.candles
+                    val current = snapState.candles
+                    if (current.isEmpty()) return@connectTickStream
                     val updated = mergeCandleTick(current, incoming)
                     wsTickCounter++
                     viewModelScope.launch {
+                        if (streamGen != marketStreamGeneration.get()) return@launch
                         val intel = if (wsTickCounter % 4 == 0 && backendClient.isValidHttpUrl(baseUrl)) {
                             backendClient.fetchMarketIntelligence(baseUrl, token, instrument).getOrNull()
                         } else null
+                        if (streamGen != marketStreamGeneration.get()) return@launch
                         applyAnalysis(updated, StreamTransportMode.FASTAPI_WEBSOCKET, intel)
                         maybeRunAutoTradeCycle()
                     }
                 },
                 onFailure = { reason ->
+                    if (streamGen != marketStreamGeneration.get()) return@connectTickStream
                     wsFailed = true
                     _terminalState.update {
                         it.copy(
@@ -974,18 +1125,23 @@ class TradingViewModel(
                     wsUrl = signalWsUrl,
                     bearerToken = token,
                     onOpen = {
-                        _terminalState.update {
-                            it.copy(wsState = it.wsState.copy(signalConnected = true))
+                        if (streamGen == marketStreamGeneration.get()) {
+                            _terminalState.update {
+                                it.copy(wsState = it.wsState.copy(signalConnected = true))
+                            }
                         }
                     },
                     onSignal = { signalDto ->
+                        if (streamGen != marketStreamGeneration.get()) return@connectSignalStream
                         if (_terminalState.value.replayState?.active == true) return@connectSignalStream
                         val pushedSignal = signalDto.signal?.toDomain("FastAPI WS Signal") ?: return@connectSignalStream
                         _terminalState.update { it.copy(signalAnalysis = pushedSignal) }
                     },
                     onFailure = {
-                        _terminalState.update {
-                            it.copy(wsState = it.wsState.copy(signalConnected = false))
+                        if (streamGen == marketStreamGeneration.get()) {
+                            _terminalState.update {
+                                it.copy(wsState = it.wsState.copy(signalConnected = false))
+                            }
                         }
                     }
                 )
@@ -996,11 +1152,14 @@ class TradingViewModel(
                     wsUrl = systemWsUrl,
                     bearerToken = token,
                     onOpen = {
-                        _terminalState.update {
-                            it.copy(wsState = it.wsState.copy(systemConnected = true))
+                        if (streamGen == marketStreamGeneration.get()) {
+                            _terminalState.update {
+                                it.copy(wsState = it.wsState.copy(systemConnected = true))
+                            }
                         }
                     },
                     onSystem = { sys ->
+                        if (streamGen != marketStreamGeneration.get()) return@connectSystemStream
                         _backendHealth.update {
                             it.copy(
                                 connected = sys.connector_connected,
@@ -1018,17 +1177,19 @@ class TradingViewModel(
                         }
                     },
                     onFailure = {
-                        _terminalState.update {
-                            it.copy(wsState = it.wsState.copy(systemConnected = false))
+                        if (streamGen == marketStreamGeneration.get()) {
+                            _terminalState.update {
+                                it.copy(wsState = it.wsState.copy(systemConnected = false))
+                            }
                         }
                     }
                 )
             }
 
-            while (viewModelScope.isActive && !wsFailed) {
+            while (viewModelScope.isActive && streamGen == marketStreamGeneration.get() && !wsFailed) {
                 delay(1500L)
             }
-            if (!viewModelScope.isActive) return
+            if (!viewModelScope.isActive || streamGen != marketStreamGeneration.get()) return
             reconnectAttempt++
             if (reconnectAttempt <= 3) {
                 _terminalState.update {
@@ -1037,6 +1198,8 @@ class TradingViewModel(
                 delay(backendClient.computeWsReconnectDelayMs(reconnectAttempt - 1))
             }
         }
+
+        if (streamGen != marketStreamGeneration.get()) return
 
         // Graceful fallback to local simulation if WebSocket stays down
         backendClient.disconnectTickStream()
@@ -1051,14 +1214,16 @@ class TradingViewModel(
                 )
             )
         }
-        runLocalSimulationLoop()
+        runLocalSimulationLoop(streamGen)
     }
 
-    private suspend fun runLocalSimulationLoop() {
-        while (viewModelScope.isActive) {
+    private suspend fun runLocalSimulationLoop(streamGen: Long) {
+        while (viewModelScope.isActive && streamGen == marketStreamGeneration.get()) {
             delay(1200L)
+            if (streamGen != marketStreamGeneration.get()) return
             val state = _terminalState.value
             if (state.replayState?.active == true) continue
+            if (state.candles.isEmpty()) continue
             val nextCandles = simEngine.nextTick(
                 currentCandles = state.candles,
                 instrumentSymbol = state.selectedInstrument,
@@ -1167,6 +1332,7 @@ class TradingViewModel(
         transport: StreamTransportMode,
         remoteIntel: MarketIntelligenceResponseDto?
     ) {
+        if (candles.isEmpty()) return
         val analysisStartNs = System.nanoTime()
         val nowTickMs = System.currentTimeMillis()
         val prevTickMs = lastTickRecordedAtMs
@@ -1299,21 +1465,35 @@ class TradingViewModel(
             }
         }
 
-        // Automated Walk-Forward Backtest Gate when switching instrument/timeframe/strategy with >= 80 bars
-        val gateKey = "${_terminalState.value.selectedInstrument}:${_terminalState.value.selectedTimeframe.code}:${updatedReport.selectedStrategyId}"
+        // Automated Walk-Forward Backtest Gate when switching instrument/timeframe/strategy with >= 80 bars (offloaded off Main thread)
+        val gateInst = _terminalState.value.selectedInstrument
+        val gateTf = _terminalState.value.selectedTimeframe.code
+        val gateStratId = updatedReport.selectedStrategyId
+        val gateKey = "$gateInst:$gateTf:$gateStratId"
         if (candles.size >= 80 && gateKey != lastAutoBacktestKey) {
             lastAutoBacktestKey = gateKey
-            val specForGate = SUPPORTED_INSTRUMENTS.firstOrNull { it.symbol == _terminalState.value.selectedInstrument }
+            val gateStreamGen = marketStreamGeneration.get()
+            val specForGate = SUPPORTED_INSTRUMENTS.firstOrNull { it.symbol == gateInst }
                 ?: SUPPORTED_INSTRUMENTS.first()
-            _autoBacktestGate.value = LocalMlCalibrationEngine.runAutoBacktestGate(
-                candles = candles,
-                instrument = _terminalState.value.selectedInstrument,
-                timeframe = _terminalState.value.selectedTimeframe.code,
-                strategyId = updatedReport.selectedStrategyId,
-                riskPolicy = policy,
-                stakeAmount = resolvedStrategy.tradeAmount,
-                payoutRate = specForGate.payoutRate
-            )
+            val candlesCopy = candles.toList()
+            val gateStake = resolvedStrategy.tradeAmount
+            autoBacktestGateJob?.cancel()
+            autoBacktestGateJob = viewModelScope.launch(Dispatchers.Default) {
+                val gateResult = runCatching {
+                    LocalMlCalibrationEngine.runAutoBacktestGate(
+                        candles = candlesCopy,
+                        instrument = gateInst,
+                        timeframe = gateTf,
+                        strategyId = gateStratId,
+                        riskPolicy = policy,
+                        stakeAmount = gateStake,
+                        payoutRate = specForGate.payoutRate
+                    )
+                }.getOrNull()
+                if (gateResult != null && gateStreamGen == marketStreamGeneration.get()) {
+                    _autoBacktestGate.value = gateResult
+                }
+            }
         }
 
         val riskCheck = RiskManagementEngine.validateOrder(
@@ -1811,6 +1991,7 @@ class TradingViewModel(
                 )
                 localRepository.createTrade(pendingIqTrade)
 
+                val effectiveDurLabel = if (_terminalState.value.tradingInvestmentMode == TradingInvestmentMode.BLITZ) "30s" else tfCode
                 val meta = PendingIqTradeMeta(
                     localTradeId = iqTradeId,
                     brokerOrderId = ack.brokerOrderId,
@@ -1820,7 +2001,9 @@ class TradingViewModel(
                     entryPrice = ack.entryPrice,
                     expiresAtSec = ack.expiresAtSec,
                     activeId = ack.activeId,
-                    timeframeSec = strategy.expirySeconds.coerceAtLeast(30)
+                    timeframeSec = strategy.expirySeconds.coerceAtLeast(30),
+                    timeframeCode = effectiveDurLabel,
+                    totalExpirySec = strategy.expirySeconds.coerceAtLeast(30)
                 )
                 pendingIqTrades[iqTradeId] = meta
                 _terminalState.update {
@@ -1834,13 +2017,13 @@ class TradingViewModel(
                     isSignal = true,
                     title = "IQ OPTION PRACTICE • ${directionToUse.name}",
                     lines = listOf(
-                        "$routedLabel #${ack.brokerOrderId} • $${format2(strategy.tradeAmount)}",
+                        "$routedLabel ($effectiveDurLabel) #${ack.brokerOrderId} • $${format2(strategy.tradeAmount)}",
                         "เข้า ${formatPrice(ack.entryPrice)} • ยอดคงเหลือ $${format2(updatedPracticeBal)}"
                     )
                 )
                 finishPipeline(
                     ExecutionStage.RESULT_VERIFICATION,
-                    "เปิดออเดอร์ IQ Option Practice $routedLabel #${ack.brokerOrderId} แล้ว — รอผลหมดอายุ"
+                    "เปิดออเดอร์ IQ Option Practice $routedLabel ($effectiveDurLabel) #${ack.brokerOrderId} แล้ว — รอผลหมดอายุ"
                 )
                 viewModelScope.launch { watchIqOptionSettlement(meta) }
                 return
@@ -2029,6 +2212,7 @@ class TradingViewModel(
             )
 
             val localExpiresSec = simExpiresAt / 1000L
+            val localDurLabel = if (_terminalState.value.tradingInvestmentMode == TradingInvestmentMode.BLITZ) "30s" else tfCode
             _terminalState.update {
                 it.copy(
                     executionStage = ExecutionStage.RESULT_VERIFICATION,
@@ -2041,7 +2225,9 @@ class TradingViewModel(
                         entryPrice = entryPrice,
                         expiresAtEpochSec = localExpiresSec,
                         remainingSec = 3L,
-                        phase = SettlementWatchPhase.WAITING_EXPIRY
+                        phase = SettlementWatchPhase.WAITING_EXPIRY,
+                        timeframeCode = localDurLabel,
+                        totalExpirySec = strategy.expirySeconds.coerceAtLeast(30)
                     )
                 )
             }
@@ -2598,7 +2784,9 @@ class TradingViewModel(
                         expiresAtEpochSec = meta.expiresAtSec,
                         remainingSec = remaining.coerceAtLeast(0L),
                         phase = phase,
-                        attemptNumber = attempt
+                        attemptNumber = attempt,
+                        timeframeCode = meta.timeframeCode,
+                        totalExpirySec = meta.totalExpirySec
                     )
                 )
             }
@@ -2671,8 +2859,9 @@ class TradingViewModel(
                 return
             }
 
+            val cacheTfCode = meta.timeframeCode.takeIf { it != "30s" } ?: tf.code
             val liveCandles = fetchedLive?.takeIf { it.isNotEmpty() }
-                ?: localRepository.getCachedCandlesOnce(baseInst, tf.code, 60).takeIf { it.isNotEmpty() }
+                ?: localRepository.getCachedCandlesOnce(baseInst, cacheTfCode, 60).takeIf { it.isNotEmpty() }
                 ?: if (_terminalState.value.selectedInstrument == baseInst) _terminalState.value.candles else emptyList()
             val exitCandle = OrderReconciliationCoordinator.findExpiryClosingCandle(
                 candles = liveCandles,
@@ -2931,13 +3120,18 @@ class TradingViewModel(
             val chosenModule = finalReport.strategies.firstOrNull { it.selected }
             if (chosenModule != null) {
                 val existing = activeStrategy()
+                val modeExpiry = if (state.tradingInvestmentMode == TradingInvestmentMode.BLITZ) {
+                    30
+                } else {
+                    state.selectedTimeframe.defaultExpirySec
+                }
                 val updated = chosenModule.defaultConfig.copy(
                     id = existing.id,
                     userId = currentUserId,
                     instrument = state.selectedInstrument,
                     timeframe = state.selectedTimeframe.code,
                     tradeAmount = existing.tradeAmount.coerceIn(1.0, currentRiskPolicy().maxTradeAmount),
-                    expirySeconds = existing.expirySeconds,
+                    expirySeconds = modeExpiry,
                     active = true
                 )
                 saveStrategyConfig(updated)
@@ -4271,7 +4465,7 @@ class TradingViewModel(
         val resolvedExpiry = when (term.tradingInvestmentMode) {
             TradingInvestmentMode.BLITZ -> 30
             TradingInvestmentMode.BINARY -> term.selectedTimeframe.defaultExpirySec
-            TradingInvestmentMode.DIGITAL -> maxOf(term.selectedTimeframe.defaultExpirySec, 300)
+            TradingInvestmentMode.DIGITAL -> term.selectedTimeframe.defaultExpirySec
             TradingInvestmentMode.FUTURE -> maxOf(term.selectedTimeframe.defaultExpirySec, 900)
         }
         val contextual = base.copy(
@@ -5240,6 +5434,8 @@ class TradingViewModel(
         super.onCleared()
         networkMonitor?.stop()
         marketFeedJob?.cancel()
+        autoBacktestGateJob?.cancel()
+        iqOptionClient.clearCandleSubscription()
         backendClient.disconnectTickStream()
         iqOptionClient.disconnect()
     }

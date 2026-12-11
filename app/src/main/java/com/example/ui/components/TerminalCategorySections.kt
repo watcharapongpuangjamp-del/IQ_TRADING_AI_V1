@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoGraph
@@ -48,6 +49,10 @@ import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -400,7 +405,8 @@ fun TerminalMarketSelectorCard(
     onSelectTradingInvestmentMode: (TradingInvestmentMode) -> Unit,
     onSelectInstrument: (String) -> Unit,
     onSelectTimeframe: (Timeframe) -> Unit,
-    onOpenAiTab: () -> Unit
+    onOpenAiTab: () -> Unit,
+    onAddCustomInstrument: (String) -> Unit
 ) {
     val tradingColors = LocalTradingColors.current
     Surface(
@@ -418,11 +424,19 @@ fun TerminalMarketSelectorCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val expiryBadgeText = when {
+                    activeStrategy.expirySeconds < 60 -> "${activeStrategy.expirySeconds}s"
+                    activeStrategy.expirySeconds % 60 == 0 -> "${activeStrategy.expirySeconds / 60}m"
+                    else -> "${activeStrategy.expirySeconds}s"
+                }
                 Text(
-                    text = "โหมด: ${terminalState.tradingInvestmentMode.labelTh}",
+                    text = "โหมด: ${terminalState.tradingInvestmentMode.labelTh} • อายุสัญญา $expiryBadgeText",
                     style = MaterialTheme.typography.labelMedium,
                     color = tradingColors.cyan,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 6.dp).testTag("active_expiry_label")
                 )
                 Surface(
                     color = tradingColors.surfaceCanvas,
@@ -461,11 +475,58 @@ fun TerminalMarketSelectorCard(
                 }
             }
 
+            var showAddCustomDialog by remember { mutableStateOf(false) }
+            var customSymbolInput by remember { mutableStateOf("") }
+
+            if (showAddCustomDialog) {
+                androidx.compose.material3.AlertDialog(
+                    onDismissRequest = { showAddCustomDialog = false },
+                    title = { Text("เพิ่มคู่สินทรัพย์แบบแมนนวล") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("พิมพ์ชื่อคู่สินทรัพย์ที่ต้องการเพิ่ม (เช่น AAPL, TSLA, BTC/EUR):", style = MaterialTheme.typography.bodySmall)
+                            androidx.compose.material3.OutlinedTextField(
+                                value = customSymbolInput,
+                                onValueChange = { customSymbolInput = it },
+                                label = { Text("ชื่อคู่สินทรัพย์") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth().testTag("custom_symbol_input")
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = {
+                                if (customSymbolInput.isNotBlank()) {
+                                    onAddCustomInstrument(customSymbolInput.trim().uppercase())
+                                    customSymbolInput = ""
+                                    showAddCustomDialog = false
+                                }
+                            },
+                            modifier = Modifier.testTag("confirm_add_custom_instrument")
+                        ) {
+                            Text("เพิ่มและเลือก", color = tradingColors.bullish, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    dismissButton = {
+                        androidx.compose.material3.TextButton(
+                            onClick = { showAddCustomDialog = false }
+                        ) {
+                            Text("ยกเลิก", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    },
+                    containerColor = tradingColors.surfaceElevated,
+                    textContentColor = MaterialTheme.colorScheme.onSurface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface
+                )
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 SUPPORTED_INSTRUMENTS.forEach { spec ->
                     FilterChip(
@@ -481,9 +542,28 @@ fun TerminalMarketSelectorCard(
                             selectedContainerColor = tradingColors.cyanContainer,
                             selectedLabelColor = tradingColors.cyan
                         ),
-                        modifier = Modifier.testTag("instrument_${spec.symbol.replace("/", "_")}")
+                        modifier = Modifier.testTag("instrument_${spec.symbol.replace("/", "_").replace(".", "_")}")
                     )
                 }
+
+                FilterChip(
+                    selected = false,
+                    onClick = { showAddCustomDialog = true },
+                    label = {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Text("เพิ่มคู่...", style = MaterialTheme.typography.labelMedium)
+                        }
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = tradingColors.surfaceCanvas,
+                        labelColor = tradingColors.cyan
+                    ),
+                    modifier = Modifier.testTag("add_custom_instrument_chip")
+                )
             }
 
             Row(
@@ -1030,8 +1110,13 @@ fun TerminalAutoTradeEngineCard(
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
+                        val headerExpiry = when {
+                            activeStrategy.expirySeconds < 60 -> "${activeStrategy.expirySeconds}s"
+                            activeStrategy.expirySeconds % 60 == 0 -> "${activeStrategy.expirySeconds / 60}m"
+                            else -> "${activeStrategy.expirySeconds}s"
+                        }
                         Text(
-                            text = "${terminalState.selectedInstrument} (${terminalState.selectedTimeframe.code}) • ${activeSelectedMlModel.displayName} • วงเงิน $${String.format("%.0f", activeStrategy.tradeAmount)} • เหลือ ${risk.remainingDailyTrades} ไม้",
+                            text = "${terminalState.selectedInstrument} (${terminalState.selectedTimeframe.code} • Expiry $headerExpiry) • ${activeSelectedMlModel.displayName} • วงเงิน $${String.format("%.0f", activeStrategy.tradeAmount)} • เหลือ ${risk.remainingDailyTrades} ไม้",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1207,7 +1292,7 @@ fun TerminalAutoTradeEngineCard(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "${watch.instrument} ${watch.direction} • $${String.format("%.2f", watch.stake)}",
+                                        text = "${watch.instrument} ${watch.direction} (${watch.timeframeCode}) • $${String.format("%.2f", watch.stake)}",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onSurface
@@ -1223,12 +1308,17 @@ fun TerminalAutoTradeEngineCard(
                                         color = watchAccent
                                     )
                                 }
+                                val formattedCountdown = if (watch.remainingSec >= 60L) {
+                                    String.format("%d:%02d", watch.remainingSec / 60L, watch.remainingSec % 60L)
+                                } else {
+                                    "${watch.remainingSec}s"
+                                }
                                 Surface(
                                     color = watchAccent.copy(alpha = 0.16f),
                                     shape = RoundedCornerShape(8.dp)
                                 ) {
                                     Text(
-                                        text = "${watch.remainingSec}s",
+                                        text = formattedCountdown,
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.Bold,
                                         color = watchAccent,
@@ -1238,8 +1328,9 @@ fun TerminalAutoTradeEngineCard(
                                     )
                                 }
                             }
+                            val denomSec = watch.totalExpirySec.coerceAtLeast(30).toFloat()
                             val progressFraction = when (watch.phase) {
-                                SettlementWatchPhase.WAITING_EXPIRY -> (1f - (watch.remainingSec.coerceAtMost(60L) / 60f)).coerceIn(0.15f, 0.9f)
+                                SettlementWatchPhase.WAITING_EXPIRY -> (1f - (watch.remainingSec.toFloat() / denomSec)).coerceIn(0.08f, 0.92f)
                                 SettlementWatchPhase.POLLING_BROKER -> ((watch.attemptNumber.coerceIn(1, 10)) / 10f).coerceIn(0.15f, 0.95f)
                                 SettlementWatchPhase.CANDLE_FALLBACK -> 1f
                             }
