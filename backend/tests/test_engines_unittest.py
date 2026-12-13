@@ -1517,6 +1517,93 @@ class TestPurePythonEngines(unittest.TestCase):
         self.assertIn("Max drawdown limit reached", blocked_decision.reason)
         self.assertEqual(blocked_decision.remaining_loss_budget, 0.0)
 
+    def test_iq_option_get_candles_paginates_backwards_for_backtesting(self) -> None:
+        calls: list[dict] = []
+
+        class _PaginatingFakeWs:
+            def __init__(self) -> None:
+                self._queue: asyncio.Queue[str] = asyncio.Queue()
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                name = msg.get("name")
+                rid = msg.get("request_id", "")
+                if name == "ssid":
+                    await self._queue.put(json.dumps({"name": "profile", "request_id": rid, "msg": {"result": True}}))
+                elif name == "sendMessage":
+                    inner = msg.get("msg", {})
+                    mname = inner.get("name")
+                    body = inner.get("body", {})
+                    if mname == "get-initialization-data":
+                        await self._queue.put(json.dumps({"name": "initialization-data", "request_id": rid, "msg": {}}))
+                    elif mname == "get-candles":
+                        calls.append(dict(body))
+                        to_sec = int(body["to"])
+                        cnt = int(body["count"])
+                        candles = [
+                            {
+                                "from": to_sec - (cnt - 1 - i) * 60,
+                                "open": 1.0840 + i * 0.00001,
+                                "close": 1.0841 + i * 0.00001,
+                                "min": 1.0839,
+                                "max": 1.0842,
+                                "volume": 100.0,
+                            }
+                            for i in range(cnt)
+                        ]
+                        await self._queue.put(
+                            json.dumps({"name": "candles", "request_id": rid, "msg": {"candles": candles}})
+                        )
+
+            async def recv(self) -> str:
+                return await self._queue.get()
+
+            async def close(self) -> None:
+                await self._queue.put("")
+
+        fake_ws = _PaginatingFakeWs()
+
+        async def _ws_factory(_url: str):
+            return fake_ws
+
+        async def _run():
+            conn = IQOptionBrokerConnector(
+                email="trader@iqoption.com",
+                password="secret",
+                balance_mode="PRACTICE",
+                ws_factory=_ws_factory,
+            )
+            conn._connected = True
+            conn._ws = fake_ws
+            conn._reader_task = asyncio.create_task(conn._ws_read_loop())
+            try:
+                candles = await conn.get_candles("EUR/USD", "1m", limit=420)
+                return candles
+            finally:
+                await conn.disconnect()
+
+        candles = asyncio.run(_run())
+        self.assertEqual(len(candles), 420)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["count"], 300)
+        self.assertEqual(calls[1]["count"], 120)
+        self.assertTrue(all(candles[i]["timestamp"] < candles[i + 1]["timestamp"] for i in range(len(candles) - 1)))
+
+        bt = WalkForwardBacktestEngine.run_backtest(
+            candles=candles,
+            instrument="EUR/USD",
+            timeframe="1m",
+            strategy_id="ema_trend_following",
+            stake_amount=20.0,
+            payout_rate=0.87,
+            initial_capital=1000.0,
+            source_label="IQ Option Historical WS",
+        )
+        self.assertEqual(bt["bars_evaluated"], 420)
+        self.assertEqual(bt["initial_capital"], 1000.0)
+        self.assertEqual(bt["source_label"], "IQ Option Historical WS")
+        self.assertAlmostEqual(bt["return_on_capital_pct"], round((bt["net_pnl"] / 1000.0) * 100.0, 2), places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -450,15 +450,30 @@ private fun LocalTradingShell(
                                 onRollbackLocalMl = { id -> viewModel.rollbackOnDeviceMlCalibration(id) },
                                 autoBacktestGate = autoBacktestGate,
                                 iqOptionConnected = practiceSession.connected && practiceSession.isRealBrokerSession,
-                                onRunCustomBacktest = viewModel::runCustomStrategyBacktest,
-                                onRunBuiltInBacktest = { inst, tf, id, stake, bars, mode ->
+                                defaultTimeframe = terminalState.selectedTimeframe,
+                                availableInstruments = com.example.model.SUPPORTED_INSTRUMENTS.toList(),
+                                onRunCustomBacktest = { inst, tf, spec, stake, bars, mode, payout, cap ->
+                                    viewModel.runCustomStrategyBacktest(
+                                        instrument = inst,
+                                        timeframe = tf,
+                                        customSpec = spec,
+                                        stakeAmount = stake,
+                                        lookbackBars = bars,
+                                        dataSourceMode = mode,
+                                        payoutRateOverride = payout,
+                                        initialCapital = cap
+                                    )
+                                },
+                                onRunBuiltInBacktest = { inst, tf, id, stake, bars, mode, payout, cap ->
                                     viewModel.runWalkForwardBacktest(
                                         instrument = inst,
                                         timeframe = tf,
                                         strategyId = id,
                                         stakeAmount = stake,
                                         lookbackBars = bars,
-                                        dataSourceMode = mode
+                                        dataSourceMode = mode,
+                                        payoutRateOverride = payout,
+                                        initialCapital = cap
                                     )
                                 }
                             )

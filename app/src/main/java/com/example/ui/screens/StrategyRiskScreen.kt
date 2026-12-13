@@ -96,14 +96,18 @@ fun StrategyRiskScreen(
     onRollbackLocalMl: (String) -> Unit = {},
     autoBacktestGate: AutoBacktestGateStatus? = null,
     iqOptionConnected: Boolean = false,
+    defaultTimeframe: Timeframe = Timeframe.fromCode(strategy.timeframe),
+    availableInstruments: List<com.example.model.InstrumentSpec> = com.example.model.SUPPORTED_INSTRUMENTS.toList(),
     onRunCustomBacktest: (
         instrument: String,
         timeframe: Timeframe,
         customSpec: CustomBacktestStrategySpec,
         stakeAmount: Double,
         lookbackBars: Int,
-        dataSourceMode: BacktestDataSourceMode
-    ) -> Unit = { inst, tf, _, stake, _, _ ->
+        dataSourceMode: BacktestDataSourceMode,
+        payoutRateOverride: Double,
+        initialCapital: Double
+    ) -> Unit = { inst, tf, _, stake, _, _, _, _ ->
         onRunBacktest(inst, tf, com.example.engine.LocalBacktestEngine.CUSTOM_STRATEGY_ID, stake)
     },
     onRunBuiltInBacktest: (
@@ -112,8 +116,10 @@ fun StrategyRiskScreen(
         strategyId: String,
         stakeAmount: Double,
         lookbackBars: Int,
-        dataSourceMode: BacktestDataSourceMode
-    ) -> Unit = { inst, tf, id, stake, _, _ ->
+        dataSourceMode: BacktestDataSourceMode,
+        payoutRateOverride: Double,
+        initialCapital: Double
+    ) -> Unit = { inst, tf, id, stake, _, _, _, _ ->
         onRunBacktest(inst, tf, id, stake)
     },
     modifier: Modifier = Modifier
@@ -393,13 +399,18 @@ fun StrategyRiskScreen(
                                         bbStdDev = bbStdDev,
                                         minConfidence = minConfidence
                                     )
+                                    val instPayout = availableInstruments.firstOrNull {
+                                        it.symbol.equals(instrument, ignoreCase = true)
+                                    }?.payoutRate ?: 0.85
                                     onRunCustomBacktest(
                                         instrument,
                                         Timeframe.fromCode(editedCfg.timeframe),
-                                        CustomBacktestStrategySpec(strategyConfig = editedCfg),
+                                        CustomBacktestStrategySpec(strategyConfig = editedCfg, payoutRate = instPayout),
                                         editedCfg.tradeAmount,
                                         360,
-                                        BacktestDataSourceMode.AUTO_IQ_THEN_CACHE
+                                        BacktestDataSourceMode.AUTO_IQ_THEN_CACHE,
+                                        instPayout,
+                                        500.0
                                     )
                                     selectedTab = 3
                                 },
@@ -550,6 +561,8 @@ fun StrategyRiskScreen(
                         autoBacktestGate = autoBacktestGate,
                         activeStrategy = strategy,
                         iqOptionConnected = iqOptionConnected,
+                        defaultTimeframe = defaultTimeframe,
+                        availableInstruments = availableInstruments,
                         onRunCustomBacktest = onRunCustomBacktest,
                         onRunBuiltInBacktest = onRunBuiltInBacktest,
                         onSaveCustomStrategy = onSaveStrategy

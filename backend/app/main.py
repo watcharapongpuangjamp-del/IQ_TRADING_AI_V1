@@ -998,9 +998,28 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     ) -> BacktestRunResponse:
         if not INSTRUMENT_PATTERN.match(payload.instrument):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid instrument format.")
-        candles = HistoricalCandleRepository.get_candles(
-            db, payload.instrument, payload.timeframe, limit=payload.lookback_bars
-        )
+        candles: List[Dict[str, float]] = []
+        source_label = connector.name
+        if isinstance(connector, IQOptionBrokerConnector) and connector.connected:
+            try:
+                candles = await connector.get_candles(
+                    instrument=payload.instrument,
+                    timeframe=payload.timeframe,
+                    limit=payload.lookback_bars,
+                )
+                HistoricalCandleRepository.upsert_candles(
+                    db, payload.instrument, payload.timeframe, candles, source=connector.name
+                )
+                source_label = "IQ Option Historical WS"
+            except Exception:
+                candles = []
+
+        if len(candles) < payload.lookback_bars:
+            candles = HistoricalCandleRepository.get_candles(
+                db, payload.instrument, payload.timeframe, limit=payload.lookback_bars
+            )
+            if candles:
+                source_label = "Backend Historical SQLite"
         if len(candles) < payload.lookback_bars:
             candles = await connector.get_candles(
                 instrument=payload.instrument,
@@ -1010,7 +1029,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             HistoricalCandleRepository.upsert_candles(
                 db, payload.instrument, payload.timeframe, candles, source=connector.name
             )
-        payout = INSTRUMENT_SPECS.get(payload.instrument, INSTRUMENT_SPECS["EUR/USD"])["payout"]
+            source_label = connector.name
+
+        default_payout = INSTRUMENT_SPECS.get(payload.instrument, INSTRUMENT_SPECS["EUR/USD"])["payout"]
+        payout = float(payload.payout_rate) if payload.payout_rate is not None else float(default_payout)
         try:
             res = WalkForwardBacktestEngine.run_backtest(
                 candles=candles,
@@ -1020,6 +1042,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
                 stake_amount=payload.stake_amount,
                 payout_rate=payout,
                 expiry_bars=payload.expiry_bars,
+                initial_capital=payload.initial_capital,
+                source_label=source_label,
             )
         except KeyError as exc:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

@@ -866,6 +866,8 @@ class IQOptionBrokerConnector(BrokerConnector):
         unique_candidates = [cid for cid in candidates if not (cid in seen or seen.add(cid))]
 
         now_sec = self._server_now_sec()
+        target_limit = max(25, min(int(limit), 1000))
+        first_batch_count = min(300, target_limit)
         for active_id in unique_candidates:
             resp = await self._send_message(
                 "get-candles",
@@ -873,7 +875,7 @@ class IQOptionBrokerConnector(BrokerConnector):
                     "active_id": active_id,
                     "size": tf_sec,
                     "to": now_sec,
-                    "count": max(25, min(limit, 500)),
+                    "count": first_batch_count,
                 },
                 version="2.0",
             )
@@ -882,10 +884,47 @@ class IQOptionBrokerConnector(BrokerConnector):
             if isinstance(raw_list, list) and len(raw_list) > 0:
                 parsed = [c for item in raw_list if isinstance(item, dict) for c in [self._normalize_candle(item)] if c]
                 if parsed:
-                    parsed.sort(key=lambda c: c["timestamp"])
+                    collected: Dict[int, Dict[str, float]] = {int(c["timestamp"]): c for c in parsed}
+                    earliest_sec = min(collected.keys()) // 1000
+                    batch_calls = 1
+                    while len(collected) < target_limit and len(parsed) >= min(first_batch_count, 100) and batch_calls < 5:
+                        remaining = max(30, min(300, target_limit - len(collected)))
+                        query_to_sec = max(1, earliest_sec - 1)
+                        older_resp = await self._send_message(
+                            "get-candles",
+                            {
+                                "active_id": active_id,
+                                "size": tf_sec,
+                                "to": query_to_sec,
+                                "count": remaining,
+                            },
+                            version="2.0",
+                        )
+                        older_msg = older_resp.get("msg")
+                        older_raw = older_msg.get("candles") if isinstance(older_msg, dict) else None
+                        if not isinstance(older_raw, list) or not older_raw:
+                            break
+                        older_parsed = [
+                            c for item in older_raw if isinstance(item, dict) for c in [self._normalize_candle(item)] if c
+                        ]
+                        if not older_parsed:
+                            break
+                        added_new = 0
+                        for candle in older_parsed:
+                            ts_key = int(candle["timestamp"])
+                            if ts_key not in collected:
+                                collected[ts_key] = candle
+                                added_new += 1
+                        next_earliest_sec = min(int(c["timestamp"]) for c in older_parsed) // 1000
+                        if added_new == 0 or next_earliest_sec <= 0 or next_earliest_sec >= earliest_sec:
+                            break
+                        earliest_sec = next_earliest_sec
+                        batch_calls += 1
+
+                    ordered = [collected[k] for k in sorted(collected.keys())][-target_limit:]
                     self._active_id_cache[instrument] = active_id
-                    self._latest_candles[(active_id, tf_sec)] = parsed[-limit:]
-                    return parsed[-limit:]
+                    self._latest_candles[(active_id, tf_sec)] = ordered
+                    return ordered
 
         raise RuntimeError(f"IQ Option returned no candle history for {instrument} ({timeframe}).")
 

@@ -23,6 +23,8 @@ class WalkForwardBacktestEngine:
         payout_rate: float = 0.85,
         expiry_bars: int = 1,
         warmup_bars: int = 35,
+        initial_capital: float = 500.0,
+        source_label: str = "FastAPI Walk-Forward",
     ) -> Dict[str, object]:
         ordered = sorted((dict(c) for c in candles), key=lambda x: int(x["timestamp"]))
         valid, reason = MarketIntelligenceEngine.validate_candles(ordered)
@@ -111,6 +113,8 @@ class WalkForwardBacktestEngine:
             else (round(min(9.99, gross_profit), 3) if gross_profit > 0 else 0.0)
         )
         expectancy = round(equity / total_trades, 2) if total_trades > 0 else 0.0
+        effective_initial = max(float(initial_capital), float(stake_amount) * 5.0)
+        return_on_capital_pct = round((equity / effective_initial) * 100.0, 2)
 
         return {
             "instrument": instrument,
@@ -128,6 +132,9 @@ class WalkForwardBacktestEngine:
             "profit_factor": profit_factor,
             "max_drawdown": round(max_drawdown, 2),
             "expectancy": expectancy,
+            "initial_capital": round(effective_initial, 2),
+            "return_on_capital_pct": return_on_capital_pct,
+            "source_label": source_label,
             "equity_curve": equity_curve[-80:],
             "simulated_trades": simulated_trades[-40:],
         }

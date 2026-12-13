@@ -623,6 +623,8 @@ class BacktestRunRequest(BaseModel):
     stake_amount: float = Field(default=25.0, ge=1.0, le=100_000.0)
     lookback_bars: int = Field(default=180, ge=60, le=1000)
     expiry_bars: int = Field(default=1, ge=1, le=5)
+    payout_rate: Optional[float] = Field(default=None, ge=0.10, le=1.50)
+    initial_capital: float = Field(default=500.0, ge=10.0, le=1_000_000.0)
 
 
 class BacktestTradeSampleSchema(BaseModel):
@@ -652,6 +654,9 @@ class BacktestRunResponse(BaseModel):
     profit_factor: float
     max_drawdown: float
     expectancy: float
+    initial_capital: float = 500.0
+    return_on_capital_pct: float = 0.0
+    source_label: str = "FastAPI Walk-Forward"
     equity_curve: List[float]
     simulated_trades: List[BacktestTradeSampleSchema]
 

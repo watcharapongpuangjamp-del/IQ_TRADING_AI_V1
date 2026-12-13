@@ -56,6 +56,9 @@ import com.example.model.BacktestReport
 import com.example.model.CustomBacktestStrategySpec
 import com.example.model.CustomIndicatorRule
 import com.example.model.CustomRuleCombinator
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import com.example.model.InstrumentSpec
 import com.example.model.SUPPORTED_INSTRUMENTS
 import com.example.model.StrategyConfig
 import com.example.model.Timeframe
@@ -75,14 +78,18 @@ fun BacktestLabPanel(
     autoBacktestGate: AutoBacktestGateStatus? = null,
     activeStrategy: StrategyConfig = StrategyConfig(),
     iqOptionConnected: Boolean = false,
+    defaultTimeframe: Timeframe = Timeframe.fromCode(activeStrategy.timeframe),
+    availableInstruments: List<InstrumentSpec> = SUPPORTED_INSTRUMENTS.toList(),
     onRunCustomBacktest: (
         instrument: String,
         timeframe: Timeframe,
         customSpec: CustomBacktestStrategySpec,
         stakeAmount: Double,
         lookbackBars: Int,
-        dataSourceMode: BacktestDataSourceMode
-    ) -> Unit = { inst, tf, _, stake, _, _ ->
+        dataSourceMode: BacktestDataSourceMode,
+        payoutRateOverride: Double,
+        initialCapital: Double
+    ) -> Unit = { inst, tf, _, stake, _, _, _, _ ->
         onRunBacktest(inst, tf, LocalBacktestEngine.CUSTOM_STRATEGY_ID, stake)
     },
     onRunBuiltInBacktest: (
@@ -91,8 +98,10 @@ fun BacktestLabPanel(
         strategyId: String,
         stakeAmount: Double,
         lookbackBars: Int,
-        dataSourceMode: BacktestDataSourceMode
-    ) -> Unit = { inst, tf, id, stake, _, _ ->
+        dataSourceMode: BacktestDataSourceMode,
+        payoutRateOverride: Double,
+        initialCapital: Double
+    ) -> Unit = { inst, tf, id, stake, _, _, _, _ ->
         onRunBacktest(inst, tf, id, stake)
     },
     onSaveCustomStrategy: (StrategyConfig) -> Unit = {},
@@ -103,13 +112,21 @@ fun BacktestLabPanel(
         listOf(LocalBacktestEngine.CUSTOM_STRATEGY_ID to "Custom Strategy") +
             LocalStrategySelectorEngine.listCatalogIdsAndNames()
     }
+    val resolvedInstruments = remember(availableInstruments, defaultInstrument) {
+        availableInstruments.ifEmpty { SUPPORTED_INSTRUMENTS.toList() }
+    }
 
     var selectedInstrument by remember(defaultInstrument) { mutableStateOf(defaultInstrument) }
-    var selectedTimeframe by remember { mutableStateOf(Timeframe.M1) }
+    var selectedTimeframe by remember(defaultTimeframe) { mutableStateOf(defaultTimeframe) }
     var selectedStrategyId by remember { mutableStateOf(LocalBacktestEngine.CUSTOM_STRATEGY_ID) }
     var dataSourceMode by remember { mutableStateOf(BacktestDataSourceMode.AUTO_IQ_THEN_CACHE) }
     var lookbackBars by remember { mutableIntStateOf(360) }
     var stakeAmount by remember(defaultStake) { mutableDoubleStateOf(defaultStake.coerceIn(5.0, 250.0)) }
+    val initialInstSpec = resolvedInstruments.firstOrNull { it.symbol.equals(selectedInstrument, ignoreCase = true) }
+    var payoutRate by remember(selectedInstrument) {
+        mutableDoubleStateOf((initialInstSpec?.payoutRate ?: 0.85).coerceIn(0.65, 0.95))
+    }
+    var initialCapital by remember { mutableDoubleStateOf(500.0) }
 
     // Editable custom strategy parameters initialized from activeStrategy
     var customName by remember(activeStrategy.id, activeStrategy.updatedAtMillis) {
@@ -157,7 +174,8 @@ fun BacktestLabPanel(
             enabledRules = enabledRules.ifEmpty { setOf(CustomIndicatorRule.EMA_CROSS_TREND) },
             combinator = selectedCombinator,
             adxMinThreshold = adxMinThreshold,
-            expiryBars = expiryBars
+            expiryBars = expiryBars,
+            payoutRate = payoutRate
         )
     }
 
@@ -249,24 +267,34 @@ fun BacktestLabPanel(
                 }
 
                 Text(
-                    text = "สินทรัพย์ทดสอบ",
+                    text = "สินทรัพย์ทดสอบ (${resolvedInstruments.size} คู่)",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                FlowRow(
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    SUPPORTED_INSTRUMENTS.take(6).forEach { spec ->
+                    resolvedInstruments.forEach { spec ->
                         FilterChip(
                             selected = selectedInstrument == spec.symbol,
                             onClick = { selectedInstrument = spec.symbol },
-                            label = { Text(spec.symbol, style = MaterialTheme.typography.labelSmall) },
+                            label = {
+                                Text(
+                                    "${spec.symbol} (${(spec.payoutRate * 100).roundToInt()}%)",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = tradingColors.cyanContainer,
                                 selectedLabelColor = tradingColors.cyan
                             ),
-                            modifier = Modifier.heightIn(min = 48.dp)
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("backtest_instrument_${spec.symbol.replace("/", "_").replace(".", "_")}")
                         )
                     }
                 }
@@ -521,6 +549,55 @@ fun BacktestLabPanel(
                     }
                 }
 
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("อัตราจ่าย IQ Option (Payout) & ทุนเริ่มต้น", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            "${(payoutRate * 100).roundToInt()}% • ทุน $${initialCapital.roundToInt()}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tradingColors.bullish,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(0.75, 0.80, 0.85, 0.87, 0.90).forEach { pr ->
+                            val pct = (pr * 100).roundToInt()
+                            FilterChip(
+                                selected = abs(payoutRate - pr) < 0.005,
+                                onClick = { payoutRate = pr },
+                                label = { Text("${pct}%", style = MaterialTheme.typography.labelSmall) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = tradingColors.bullishContainer,
+                                    selectedLabelColor = tradingColors.bullish
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("backtest_payout_$pct")
+                            )
+                        }
+                        listOf(100.0, 500.0, 1000.0, 5000.0).forEach { cap ->
+                            FilterChip(
+                                selected = abs(initialCapital - cap) < 1.0,
+                                onClick = { initialCapital = cap },
+                                label = { Text("$${cap.roundToInt()}", style = MaterialTheme.typography.labelSmall) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = tradingColors.cyanContainer,
+                                    selectedLabelColor = tradingColors.cyan
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("backtest_capital_${cap.roundToInt()}")
+                            )
+                        }
+                    }
+                }
+
                 Column {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -555,7 +632,9 @@ fun BacktestLabPanel(
                                 buildCustomSpec(),
                                 stakeAmount,
                                 lookbackBars,
-                                dataSourceMode
+                                dataSourceMode,
+                                payoutRate,
+                                initialCapital
                             )
                         } else {
                             onRunBuiltInBacktest(
@@ -564,7 +643,9 @@ fun BacktestLabPanel(
                                 selectedStrategyId,
                                 stakeAmount,
                                 lookbackBars,
-                                dataSourceMode
+                                dataSourceMode,
+                                payoutRate,
+                                initialCapital
                             )
                         }
                     },
@@ -679,6 +760,8 @@ private fun BacktestResultsCard(report: BacktestReport) {
     val tradingColors = LocalTradingColors.current
     val netPositive = report.netPnl >= 0.0
     val netColor = if (netPositive) tradingColors.bullish else tradingColors.bearish
+    val endingBalance = (report.initialCapital + report.netPnl).coerceAtLeast(0.0)
+    var tradeOutcomeFilter by remember(report) { mutableStateOf("ALL") }
 
     Surface(
         color = tradingColors.surfaceElevated,
@@ -741,7 +824,7 @@ private fun BacktestResultsCard(report: BacktestReport) {
             ) {
                 BacktestStatCell(
                     label = "Win Rate",
-                    value = "${String.format("%.1f%%", report.winRatePct)} (${report.wins}/${report.totalTrades})",
+                    value = "${String.format("%.1f%%", report.winRatePct)} (${report.wins}W/${report.losses}L)",
                     color = tradingColors.cyan,
                     modifier = Modifier
                         .weight(1f)
@@ -766,6 +849,25 @@ private fun BacktestResultsCard(report: BacktestReport) {
                     modifier = Modifier
                         .weight(1f)
                         .testTag("backtest_metric_max_drawdown")
+                )
+            }
+
+            // Simulated Capital & Gross P&L Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                BacktestStatCell(
+                    label = "ยอดทุนจำลอง (Start → End)",
+                    value = "$${String.format("%.0f", report.initialCapital)} → $${String.format("%.2f", endingBalance)}",
+                    color = netColor,
+                    modifier = Modifier.weight(1f)
+                )
+                BacktestStatCell(
+                    label = "กำไรรวม / ขาดทุนรวม",
+                    value = "+$${String.format("%.2f", report.grossProfit)} / -$${String.format("%.2f", report.grossLoss)}",
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
                 )
             }
 
@@ -941,13 +1043,41 @@ private fun BacktestResultsCard(report: BacktestReport) {
             }
 
             if (report.simulatedTrades.isNotEmpty()) {
-                Text(
-                    text = "ตัวอย่างออเดอร์จำลองล่าสุด (${report.simulatedTrades.size} ไม้)",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                val filteredTrades = remember(report.simulatedTrades, tradeOutcomeFilter) {
+                    val base = when (tradeOutcomeFilter) {
+                        "WON" -> report.simulatedTrades.filter { it.status == "WON" }
+                        "LOST" -> report.simulatedTrades.filter { it.status == "LOST" }
+                        else -> report.simulatedTrades
+                    }
+                    base.takeLast(12).reversed()
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "ประวัติออเดอร์จำลอง (${report.simulatedTrades.size} ไม้ล่าสุด)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf("ALL" to "ทั้งหมด", "WON" to "ชนะ", "LOST" to "แพ้").forEach { (key, title) ->
+                            FilterChip(
+                                selected = tradeOutcomeFilter == key,
+                                onClick = { tradeOutcomeFilter = key },
+                                label = { Text(title, style = MaterialTheme.typography.labelSmall) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = tradingColors.cyanContainer,
+                                    selectedLabelColor = tradingColors.cyan
+                                ),
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            )
+                        }
+                    }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    report.simulatedTrades.takeLast(8).reversed().forEach { sample ->
+                    filteredTrades.forEach { sample ->
                         val won = sample.status == "WON"
                         val col = if (won) tradingColors.bullish else tradingColors.bearish
                         Surface(
@@ -963,7 +1093,7 @@ private fun BacktestResultsCard(report: BacktestReport) {
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "${sample.direction} • ${sample.strategyName}",
+                                        text = "${sample.direction} • ${sample.strategyName} (${sample.status})",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurface,
                                         fontWeight = FontWeight.SemiBold

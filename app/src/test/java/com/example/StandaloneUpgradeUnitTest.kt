@@ -657,6 +657,28 @@ class StandaloneUpgradeUnitTest {
         ).getOrThrow()
         assertEquals(200, signalConfReport.barsEvaluated)
         assertTrue(signalConfReport.testedParametersSummary.contains("Signal Engine Confidence"))
+
+        // Verify exact P&L, payout math, and initial capital ROI computation
+        val payoutReport = LocalBacktestEngine.runBacktest(
+            candles = candles,
+            instrument = "EUR/USD-OTC",
+            timeframe = "1m",
+            strategyId = "ema_trend_following",
+            stakeAmount = 20.0,
+            payoutRate = 0.87,
+            expiryBars = 1,
+            initialCapital = 1000.0,
+            dataSourceLabel = "IQ Option Historical WS"
+        ).getOrThrow()
+        assertEquals(1000.0, payoutReport.initialCapital, 1e-6)
+        assertEquals(payoutReport.wins + payoutReport.losses, payoutReport.totalTrades)
+        assertEquals(payoutReport.wins * 17.4, payoutReport.grossProfit, 0.05)
+        assertEquals(payoutReport.losses * 20.0, payoutReport.grossLoss, 0.05)
+        assertEquals(payoutReport.grossProfit - payoutReport.grossLoss, payoutReport.netPnl, 0.05)
+        if (payoutReport.totalTrades > 0) {
+            assertEquals((payoutReport.wins.toDouble() / payoutReport.totalTrades) * 100.0, payoutReport.winRatePct, 0.05)
+        }
+        assertEquals((payoutReport.netPnl / 1000.0) * 100.0, payoutReport.returnOnCapitalPct, 0.05)
     }
 
     @Test

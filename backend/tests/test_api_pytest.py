@@ -327,6 +327,7 @@ def test_order_lifecycle_10_states_audit_events(client: TestClient) -> None:
 def test_unknown_timeout_never_resubmits_and_blocks_new_orders_until_reconciled(client: TestClient) -> None:
     connector = client.app.state.connector
     connector.queue_simulation_behavior("TIMEOUT", persistent_unknown=True)
+    connector.queue_settlement_outcome("WON")
 
     payload = {
         "instrument": "EUR/USD",
@@ -399,6 +400,7 @@ def test_unknown_timeout_never_resubmits_and_blocks_new_orders_until_reconciled(
 def test_pending_order_auto_reconciles_before_new_trade_without_double_counting(client: TestClient) -> None:
     connector = client.app.state.connector
     connector.queue_simulation_behavior("PENDING")
+    connector.queue_settlement_outcome("WON")
 
     pending_res = client.post(
         "/api/v1/orders",
@@ -604,12 +606,17 @@ def test_phase8_performance_backtest_diagnostics_and_five_step_live_gate(client:
             "stake_amount": 25.0,
             "lookback_bars": 120,
             "expiry_bars": 1,
+            "payout_rate": 0.87,
+            "initial_capital": 1000.0,
         },
     )
     assert bt_res.status_code == 200
     bt_body = bt_res.json()
     assert bt_body["bars_evaluated"] == 120
     assert bt_body["wins"] + bt_body["losses"] == bt_body["total_trades"]
+    assert bt_body["initial_capital"] == 1000.0
+    assert "return_on_capital_pct" in bt_body
+    assert bt_body["source_label"] != ""
 
     # 3. System diagnostics and 5-step live readiness gate
     diag_res = client.get("/api/v1/system/diagnostics", params={"instrument": "EUR/USD", "timeframe": "1m"})

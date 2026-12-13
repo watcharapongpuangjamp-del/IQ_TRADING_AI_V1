@@ -20,4 +20,13 @@ debug.keystore
 backend/artifacts/
 *.db
 *.joblib
-
+venv/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+backend/.pytest_cache/
+backend/.env
+iq_trading.db
+app/google-services.json
+public/assets/aistudio/google-services*.json

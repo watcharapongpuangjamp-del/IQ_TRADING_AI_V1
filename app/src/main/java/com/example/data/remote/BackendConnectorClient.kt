@@ -952,7 +952,9 @@ class BackendConnectorClient {
         timeframe: String,
         strategyId: String,
         stakeAmount: Double = 25.0,
-        lookbackBars: Int = 180
+        lookbackBars: Int = 180,
+        payoutRate: Double? = null,
+        initialCapital: Double = 500.0
     ): Result<BacktestReport> = safeCall {
         val response = buildApi(baseUrl).runBacktest(
             buildAuthHeader(baseUrl, bearerToken),
@@ -961,7 +963,9 @@ class BackendConnectorClient {
                 timeframe = timeframe,
                 strategy_id = strategyId,
                 stake_amount = stakeAmount,
-                lookback_bars = lookbackBars
+                lookback_bars = lookbackBars,
+                payout_rate = payoutRate,
+                initial_capital = initialCapital
             )
         )
         if (response.isSuccessful && response.body() != null) {

@@ -36,6 +36,7 @@ class SimulationConnector(BrokerConnector):
         self._deferred_settlements: Dict[str, ConnectorOrderResult] = {}
         self._settled_order_ids: Set[str] = set()
         self._queued_behaviors: List[str] = []
+        self._queued_outcomes: List[str] = []
         self._persistent_reconcile_unknown: bool = False
         self._candle_cache: Dict[str, List[Dict[str, float]]] = {}
 
@@ -70,6 +71,16 @@ class SimulationConnector(BrokerConnector):
         self._queued_behaviors.append(behavior.upper())
         self._persistent_reconcile_unknown = persistent_unknown
 
+    def queue_settlement_outcome(self, outcome: str) -> None:
+        """
+        Queue next submit_order settlement outcome for deterministic testing:
+        WON | LOST
+        """
+        normalized = outcome.strip().upper()
+        if normalized not in ("WON", "LOST"):
+            raise ValueError(f"Unsupported settlement outcome: {outcome}")
+        self._queued_outcomes.append(normalized)
+
     def set_persistent_unknown(self, enabled: bool) -> None:
         self._persistent_reconcile_unknown = enabled
 
@@ -94,7 +105,7 @@ class SimulationConnector(BrokerConnector):
 
     async def get_candles(self, instrument: str, timeframe: str, limit: int = 80) -> List[Dict[str, float]]:
         cache_key = f"{instrument}:{timeframe}"
-        if cache_key not in self._candle_cache:
+        if cache_key not in self._candle_cache or len(self._candle_cache[cache_key]) < limit:
             self._candle_cache[cache_key] = self._generate_initial_candles(instrument, timeframe, max(limit, 80))
         else:
             self._append_or_update_tick(cache_key, instrument, timeframe)
@@ -162,11 +173,25 @@ class SimulationConnector(BrokerConnector):
             self._orders_by_correlation[corr_id] = failed
             return failed
 
-        rng = random.Random()
-        drift = (rng.random() - 0.48) * spec["vol"] * 1.4
-        exit_price = max(entry_price + drift, spec["base"] * 0.5)
-        if abs(exit_price - entry_price) < 1e-8:
-            exit_price = entry_price + spec["vol"] * 0.25
+        forced_outcome = self._queued_outcomes.pop(0) if self._queued_outcomes else None
+        if forced_outcome in ("WON", "LOST"):
+            step = max(spec["vol"] * 0.5, 1e-5)
+            want_higher = (
+                (forced_outcome == "WON" and direction == "CALL")
+                or (forced_outcome == "LOST" and direction == "PUT")
+            )
+            if want_higher:
+                exit_price = round(entry_price + step, 6)
+            else:
+                exit_price = round(max(entry_price - step, 1e-6), 6)
+                if exit_price >= entry_price:
+                    exit_price = round(entry_price * 0.999, 6)
+        else:
+            rng = random.Random()
+            drift = (rng.random() - 0.48) * spec["vol"] * 1.4
+            exit_price = max(entry_price + drift, spec["base"] * 0.5)
+            if abs(exit_price - entry_price) < 1e-8:
+                exit_price = entry_price + spec["vol"] * 0.25
 
         won = (exit_price > entry_price) if direction == "CALL" else (exit_price < entry_price)
         pnl = round(amount * spec["payout"], 2) if won else round(-amount, 2)

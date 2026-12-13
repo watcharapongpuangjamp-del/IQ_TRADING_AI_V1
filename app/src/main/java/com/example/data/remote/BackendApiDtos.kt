@@ -771,7 +771,9 @@ data class BacktestRunRequestDto(
     val strategy_id: String = "regime_adaptive",
     val stake_amount: Double = 25.0,
     val lookback_bars: Int = 180,
-    val expiry_bars: Int = 1
+    val expiry_bars: Int = 1,
+    val payout_rate: Double? = null,
+    val initial_capital: Double = 500.0
 )
 
 @JsonClass(generateAdapter = true)
@@ -814,29 +816,55 @@ data class BacktestRunResponseDto(
     val profit_factor: Double = 0.0,
     val max_drawdown: Double = 0.0,
     val expectancy: Double = 0.0,
+    val initial_capital: Double = 500.0,
+    val return_on_capital_pct: Double = 0.0,
+    val source_label: String = "FastAPI Walk-Forward",
     val equity_curve: List<Double> = emptyList(),
     val simulated_trades: List<BacktestTradeSampleDto> = emptyList()
 ) {
-    fun toDomain(): BacktestReport = BacktestReport(
-        instrument = instrument,
-        timeframe = timeframe,
-        strategyId = strategy_id,
-        strategyName = strategy_name,
-        barsEvaluated = bars_evaluated,
-        totalTrades = total_trades,
-        wins = wins,
-        losses = losses,
-        winRatePct = win_rate_pct,
-        netPnl = net_pnl,
-        grossProfit = gross_profit,
-        grossLoss = gross_loss,
-        profitFactor = profit_factor,
-        maxDrawdown = max_drawdown,
-        expectancy = expectancy,
-        equityCurve = equity_curve,
-        simulatedTrades = simulated_trades.map { it.toDomain() },
-        sourceLabel = "FastAPI Walk-Forward"
-    )
+    fun toDomain(): BacktestReport {
+        val effCap = initial_capital.coerceAtLeast(10.0)
+        val roiPct = if (return_on_capital_pct != 0.0 || net_pnl == 0.0) {
+            return_on_capital_pct
+        } else {
+            kotlin.math.round((net_pnl / effCap) * 10000.0) / 100.0
+        }
+        val avgW = if (wins > 0) kotlin.math.round((gross_profit / wins) * 100.0) / 100.0 else 0.0
+        val avgL = if (losses > 0) kotlin.math.round((gross_loss / losses) * 100.0) / 100.0 else 0.0
+        val ddPct = kotlin.math.round((max_drawdown / effCap) * 10000.0) / 100.0
+        val rf = when {
+            max_drawdown > 1e-9 -> kotlin.math.round((net_pnl / max_drawdown) * 100.0) / 100.0
+            net_pnl > 0.0 -> 9.99
+            else -> 0.0
+        }
+        return BacktestReport(
+            instrument = instrument,
+            timeframe = timeframe,
+            strategyId = strategy_id,
+            strategyName = strategy_name,
+            barsEvaluated = bars_evaluated,
+            totalTrades = total_trades,
+            wins = wins,
+            losses = losses,
+            winRatePct = win_rate_pct,
+            netPnl = net_pnl,
+            grossProfit = gross_profit,
+            grossLoss = gross_loss,
+            profitFactor = profit_factor,
+            maxDrawdown = max_drawdown,
+            expectancy = expectancy,
+            equityCurve = equity_curve,
+            simulatedTrades = simulated_trades.map { it.toDomain() },
+            sourceLabel = source_label.ifBlank { "FastAPI Walk-Forward" },
+            maxDrawdownPct = ddPct,
+            avgWin = avgW,
+            avgLoss = avgL,
+            recoveryFactor = rf,
+            returnOnCapitalPct = roiPct,
+            initialCapital = effCap,
+            dataSourceSummary = "${source_label.ifBlank { "FastAPI Walk-Forward" }} ($bars_evaluated bars • $instrument $timeframe)"
+        )
+    }
 }
 
 @JsonClass(generateAdapter = true)

@@ -3362,7 +3362,9 @@ class TradingViewModel(
         customSpec: CustomBacktestStrategySpec,
         stakeAmount: Double = customSpec.strategyConfig.tradeAmount,
         lookbackBars: Int = 360,
-        dataSourceMode: BacktestDataSourceMode = BacktestDataSourceMode.AUTO_IQ_THEN_CACHE
+        dataSourceMode: BacktestDataSourceMode = BacktestDataSourceMode.AUTO_IQ_THEN_CACHE,
+        payoutRateOverride: Double? = null,
+        initialCapital: Double = 500.0
     ) {
         runWalkForwardBacktest(
             instrument = instrument,
@@ -3371,7 +3373,9 @@ class TradingViewModel(
             stakeAmount = stakeAmount,
             lookbackBars = lookbackBars,
             dataSourceMode = dataSourceMode,
-            customSpec = customSpec
+            customSpec = customSpec,
+            payoutRateOverride = payoutRateOverride,
+            initialCapital = initialCapital
         )
     }
 
@@ -3382,7 +3386,9 @@ class TradingViewModel(
         stakeAmount: Double,
         lookbackBars: Int = 360,
         dataSourceMode: BacktestDataSourceMode = BacktestDataSourceMode.AUTO_IQ_THEN_CACHE,
-        customSpec: CustomBacktestStrategySpec? = null
+        customSpec: CustomBacktestStrategySpec? = null,
+        payoutRateOverride: Double? = null,
+        initialCapital: Double = 500.0
     ) {
         viewModelScope.launch {
             _isBacktestBusy.value = true
@@ -3390,28 +3396,10 @@ class TradingViewModel(
             val token = credentialVault.getBackendToken()
             val clampedBars = lookbackBars.coerceIn(60, 1000)
             val isCustomRun = customSpec != null || strategyId == LocalBacktestEngine.CUSTOM_STRATEGY_ID
-
-            if (!isCustomRun &&
-                dataSourceMode == BacktestDataSourceMode.AUTO_IQ_THEN_CACHE &&
-                _backendHealth.value.connected &&
-                backendClient.isValidHttpUrl(baseUrl)
-            ) {
-                val remote = backendClient.runBacktest(
-                    baseUrl = baseUrl,
-                    bearerToken = token,
-                    instrument = instrument,
-                    timeframe = timeframe.code,
-                    strategyId = strategyId,
-                    stakeAmount = stakeAmount,
-                    lookbackBars = clampedBars
-                )
-                if (remote.isSuccess) {
-                    _backtestReport.value = remote.getOrNull()
-                    _isBacktestBusy.value = false
-                    _snackbarMessage.value = "รัน Walk-Forward Backtest (FastAPI, $clampedBars แท่ง) เสร็จสิ้น"
-                    return@launch
-                }
-            }
+            val spec = SUPPORTED_INSTRUMENTS.firstOrNull { it.symbol.equals(instrument, ignoreCase = true) }
+                ?: SUPPORTED_INSTRUMENTS.first()
+            val resolvedPayout = (payoutRateOverride ?: customSpec?.payoutRate ?: spec.payoutRate).coerceIn(0.10, 1.50)
+            val resolvedInitialCapital = initialCapital.coerceIn(10.0, 1_000_000.0)
 
             var resolvedCandles: List<Candle> = emptyList()
             var dataSourceLabel = ""
@@ -3439,6 +3427,47 @@ class TradingViewModel(
                     _isBacktestBusy.value = false
                     _snackbarMessage.value = "ดึงข้อมูลประวัติ IQ Option สำหรับ $instrument (${timeframe.code}) ไม่สำเร็จ: " +
                         (iqResult.exceptionOrNull()?.localizedMessage ?: "ข้อมูลไม่เพียงพอ (${fetched.size} แท่ง)")
+                    return@launch
+                }
+            }
+
+            // Fall back to FastAPI backend backtest engine when IQ Option WS wasn't used in AUTO mode
+            if (resolvedCandles.size < 45 &&
+                !isCustomRun &&
+                dataSourceMode == BacktestDataSourceMode.AUTO_IQ_THEN_CACHE &&
+                _backendHealth.value.connected &&
+                backendClient.isValidHttpUrl(baseUrl)
+            ) {
+                val remote = backendClient.runBacktest(
+                    baseUrl = baseUrl,
+                    bearerToken = token,
+                    instrument = instrument,
+                    timeframe = timeframe.code,
+                    strategyId = strategyId,
+                    stakeAmount = stakeAmount,
+                    lookbackBars = clampedBars,
+                    payoutRate = resolvedPayout,
+                    initialCapital = resolvedInitialCapital
+                )
+                val remoteReport = remote.getOrNull()
+                if (remote.isSuccess && remoteReport != null) {
+                    _backtestReport.value = remoteReport
+                    _autoBacktestGate.value = AutoBacktestGateStatus(
+                        passed = remoteReport.totalTrades >= 3 &&
+                            (remoteReport.profitFactor >= 1.02 || remoteReport.netPnl >= 0.0) &&
+                            remoteReport.maxDrawdown <= maxOf(currentRiskPolicy().maxDrawdown, stakeAmount * 6.0),
+                        strategyId = remoteReport.strategyId,
+                        instrument = instrument,
+                        timeframe = timeframe.code,
+                        outOfSampleWinRatePct = remoteReport.winRatePct,
+                        profitFactor = remoteReport.profitFactor,
+                        maxDrawdown = remoteReport.maxDrawdown,
+                        foldCount = 1,
+                        summaryReason = "FastAPI Backtest • WinRate ${remoteReport.winRatePct}% • PF ${remoteReport.profitFactor} • Net $${remoteReport.netPnl}",
+                        evaluatedAtMillis = System.currentTimeMillis()
+                    )
+                    _isBacktestBusy.value = false
+                    _snackbarMessage.value = "รัน Walk-Forward Backtest (FastAPI, ${remoteReport.barsEvaluated} แท่ง) สำเร็จ • Win ${String.format("%.1f%%", remoteReport.winRatePct)}"
                     return@launch
                 }
             }
@@ -3478,16 +3507,15 @@ class TradingViewModel(
                 dataSourceLabel = "Simulated Market Fallback (Offline)"
             }
 
-            val spec = SUPPORTED_INSTRUMENTS.firstOrNull { it.symbol == instrument } ?: SUPPORTED_INSTRUMENTS.first()
             val effectiveCustomSpec = when {
-                customSpec != null -> customSpec.copy(payoutRate = spec.payoutRate)
+                customSpec != null -> customSpec.copy(payoutRate = resolvedPayout)
                 strategyId == LocalBacktestEngine.CUSTOM_STRATEGY_ID -> CustomBacktestStrategySpec(
                     strategyConfig = effectiveActiveStrategy().copy(
                         instrument = instrument,
                         timeframe = timeframe.code,
                         tradeAmount = stakeAmount
                     ),
-                    payoutRate = spec.payoutRate
+                    payoutRate = resolvedPayout
                 )
                 else -> null
             }
@@ -3498,10 +3526,11 @@ class TradingViewModel(
                 timeframe = timeframe.code,
                 strategyId = strategyId,
                 stakeAmount = stakeAmount,
-                payoutRate = spec.payoutRate,
+                payoutRate = resolvedPayout,
                 expiryBars = effectiveCustomSpec?.expiryBars ?: 1,
                 customSpec = effectiveCustomSpec,
-                dataSourceLabel = dataSourceLabel
+                dataSourceLabel = dataSourceLabel,
+                initialCapital = resolvedInitialCapital
             ).onSuccess { report ->
                 _backtestReport.value = report
                 _autoBacktestGate.value = AutoBacktestGateStatus(
@@ -3519,7 +3548,7 @@ class TradingViewModel(
                     },
                     evaluatedAtMillis = System.currentTimeMillis()
                 )
-                _snackbarMessage.value = "Backtest (${report.strategyName}) สำเร็จ • Win ${String.format("%.1f%%", report.winRatePct)} • PF ${String.format("%.2f", report.profitFactor)} • MaxDD $${String.format("%.2f", report.maxDrawdown)}"
+                _snackbarMessage.value = "Backtest (${report.strategyName}) สำเร็จ • Win ${String.format("%.1f%%", report.winRatePct)} • PF ${String.format("%.2f", report.profitFactor)} • Net ${if (report.netPnl >= 0) "+" else "-"}$${String.format("%.2f", kotlin.math.abs(report.netPnl))}"
             }.onFailure { err ->
                 _snackbarMessage.value = "Backtest ไม่สำเร็จ: ${err.localizedMessage}"
             }
