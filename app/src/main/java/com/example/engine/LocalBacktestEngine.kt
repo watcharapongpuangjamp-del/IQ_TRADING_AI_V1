@@ -314,7 +314,7 @@ object LocalBacktestEngine {
                 profitFactor = profitFactor,
                 maxDrawdown = round2(maxDd),
                 expectancy = expectancy,
-                equityCurve = equityCurve.takeLast(120),
+                equityCurve = equityCurve.takeLast(80),
                 simulatedTrades = trades.toList(),
                 sourceLabel = resolvedSource,
                 walkForwardFolds = walkForwardFolds,
