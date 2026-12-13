@@ -33,10 +33,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -47,7 +47,7 @@ jobs:
           packages: 'platform-tools'
 
       - name: Set up Gradle 9.3.1
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: 9.3.1
 
@@ -70,7 +70,7 @@ jobs:
             printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
           fi
           if [ ! -f app/google-services.json ]; then
-            echo "::warning::app/google-services.json not found and GOOGLE_SERVICES_JSON secret is empty. Firebase Auth/Firestore will display the setup notice until GOOGLE_SERVICES_JSON is configured."
+            echo "Info: app/google-services.json not present; building in Local SQLite (Room) storage mode."
           fi
 
       - name: Run Quantitative & Risk Engine Unit Tests
@@ -81,7 +81,7 @@ jobs:
         run: gradle :app:assembleDebug
 
       - name: Upload Debug APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: iq-trading-ai-debug-apk
           path: app/build/outputs/apk/debug/*.apk
@@ -112,7 +112,7 @@ jobs:
 
       - name: Upload Signed Release APK artifact
         if: ${{ steps.release_keystore.outputs.configured == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: iq-trading-ai-release-apk
           path: app/build/outputs/apk/release/*.apk
