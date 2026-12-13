@@ -16,6 +16,7 @@ import com.example.data.remote.IqOptionAuthOutcome
 import com.example.data.remote.IqOptionDirectClient
 import com.example.data.remote.IqOptionProtocolCodec
 import com.example.data.remote.TradableActiveCandidate
+import com.example.engine.BacktestCsvExporter
 import com.example.engine.LiveReadinessEvaluator
 import com.example.engine.LocalBacktestEngine
 import com.example.engine.LocalMlCalibrationEngine
@@ -27,6 +28,8 @@ import com.example.engine.TechnicalAnalysisEngine
 import com.example.model.AutoBacktestGateStatus
 import com.example.model.AutoTradeGuardStatus
 import com.example.model.BackendHealthState
+import com.example.model.BacktestReport
+import com.example.model.BacktestTradeSample
 import com.example.model.BackupImportStrategy
 import com.example.model.Candle
 import com.example.model.CustomBacktestStrategySpec
@@ -40,6 +43,7 @@ import com.example.model.ExecutionSource
 import com.example.model.IntegrationSettings
 import com.example.model.MarketRegime
 import com.example.model.OrderLifecycleState
+import com.example.model.PerformanceBreakdownRow
 import com.example.model.PlayIntegrityVerdictStatus
 import com.example.model.PracticeConnectionMode
 import com.example.model.RiskPolicy
@@ -51,6 +55,7 @@ import com.example.model.TradeDirection
 import com.example.model.TradeRecord
 import com.example.model.TradeStatus
 import com.example.model.UserProfile
+import com.example.model.WalkForwardFoldResult
 import com.example.security.EncryptedBackupEngine
 import com.example.security.PlayIntegrityVerifier
 import kotlinx.coroutines.runBlocking
@@ -2076,5 +2081,103 @@ class StandaloneUpgradeUnitTest {
         val targets15m = codec.resolveTradableTargets("EUR/USD", 900, snapshot)
         assertTrue(targets15m.isNotEmpty())
         assertTrue(targets15m.all { it.optionTypeId == 1 })
+    }
+
+    @Test
+    fun `backtest csv exporter includes summary metrics folds regimes and full cumulative trade logs`() {
+        val sampleTrades = (1..48).map { i ->
+            val isWin = i % 3 != 0
+            BacktestTradeSample(
+                timestampMillis = 1_700_000_000_000L + i * 60_000L,
+                direction = if (i % 2 == 0) "CALL" else "PUT",
+                entryPrice = 1.085000 + i * 0.0001,
+                exitPrice = 1.085200 + i * 0.0001,
+                pnl = if (isWin) 8.50 else -10.00,
+                status = if (isWin) "WON" else "LOST",
+                marketRegime = if (i % 2 == 0) "TRENDING_UP" else "RANGING",
+                strategyName = if (i == 1) "=Formula, \"Quoted\" Strategy" else "EMA-RSI Trend"
+            )
+        }
+        val report = BacktestReport(
+            instrument = "EUR/USD-OTC",
+            timeframe = "5m",
+            strategyId = "ema_trend_following",
+            strategyName = "EMA+RSI, \"Walk-Forward\"",
+            barsEvaluated = 240,
+            totalTrades = 48,
+            wins = 32,
+            losses = 16,
+            winRatePct = 66.67,
+            netPnl = 112.00,
+            grossProfit = 272.00,
+            grossLoss = 160.00,
+            profitFactor = 1.700,
+            maxDrawdown = 20.00,
+            expectancy = 2.33,
+            equityCurve = listOf(500.0, 612.0),
+            simulatedTrades = sampleTrades,
+            sourceLabel = "IQ Option Historical WS",
+            walkForwardFolds = listOf(
+                WalkForwardFoldResult(
+                    foldIndex = 1,
+                    trainBars = 120,
+                    testBars = 40,
+                    trades = 16,
+                    wins = 11,
+                    winRatePct = 68.75,
+                    netPnl = 43.50,
+                    profitFactor = 1.870,
+                    maxDrawdown = 10.00
+                )
+            ),
+            outOfSamplePassed = true,
+            regimeBreakdown = listOf(
+                PerformanceBreakdownRow(
+                    label = "TRENDING_UP",
+                    totalTrades = 24,
+                    wins = 18,
+                    losses = 6,
+                    winRatePct = 75.0,
+                    netPnl = 93.0,
+                    profitFactor = 2.55
+                )
+            ),
+            validationSummary = "OOS passed",
+            maxDrawdownPct = 4.00,
+            avgWin = 8.50,
+            avgLoss = 10.00,
+            maxConsecutiveWins = 4,
+            maxConsecutiveLosses = 2,
+            recoveryFactor = 5.60,
+            returnOnCapitalPct = 22.40,
+            initialCapital = 500.0,
+            dataSourceSummary = "IQ Option Historical WS (240 bars)",
+            testedParametersSummary = "EMA 9/21 | Expiry 1 bar"
+        )
+
+        val fileName = BacktestCsvExporter.buildSuggestedFileName(report, nowMillis = 1_700_000_000_000L)
+        assertTrue(fileName.startsWith("iq_backtest_EUR_USD-OTC_5m_"))
+        assertTrue(fileName.endsWith(".csv"))
+
+        val csv = BacktestCsvExporter.toCsv(report, exportedAtMillis = 1_700_000_000_000L)
+        assertTrue(csv.contains("[BACKTEST_SUMMARY]"))
+        assertTrue(csv.contains("strategy_name,\"EMA+RSI, \"\"Walk-Forward\"\"\""))
+        assertTrue(csv.contains("ending_balance,612.00"))
+        assertTrue(csv.contains("[WALK_FORWARD_FOLDS]"))
+        assertTrue(csv.contains("1,120,40,16,11,68.75,43.50,1.870,10.00"))
+        assertTrue(csv.contains("[REGIME_BREAKDOWN]"))
+        assertTrue(csv.contains("TRENDING_UP,24,18,6,75.00,93.00,2.550"))
+        assertTrue(csv.contains("[TRADE_LOGS]"))
+
+        // Ensure formula-like string is neutralized and all 48 trade logs are exported without 40-row truncation
+        assertTrue(csv.contains("\"'=Formula, \"\"Quoted\"\" Strategy\""))
+        val tradeSection = csv.substringAfter("[TRADE_LOGS]\n")
+        val lines = tradeSection.trim().lines()
+        assertEquals(49, lines.size) // header + 48 trades
+        assertTrue(lines[1].startsWith("1,"))
+        assertTrue(lines[1].contains(",8.50,8.50,WON"))
+        assertTrue(lines[3].contains(",-10.00,7.00,LOST"))
+        assertTrue(lines[48].startsWith("48,"))
+        assertTrue(lines[48].contains(",112.00,LOST"))
     }
 }

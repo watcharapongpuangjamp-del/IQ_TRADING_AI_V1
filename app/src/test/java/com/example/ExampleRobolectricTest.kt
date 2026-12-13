@@ -596,6 +596,7 @@ class ExampleRobolectricTest {
         .idleFor(250, java.util.concurrent.TimeUnit.MILLISECONDS)
       composeTestRule.onAllNodesWithTag("backtest_results_card").fetchSemanticsNodes().isNotEmpty()
     }
+    composeTestRule.onNodeWithTag("export_backtest_csv_button").performScrollTo().assertExists()
     composeTestRule.onNodeWithTag("backtest_metric_win_rate").performScrollTo().assertExists()
     composeTestRule.onNodeWithTag("backtest_metric_profit_factor").performScrollTo().assertExists()
     composeTestRule.onNodeWithTag("backtest_metric_max_drawdown").performScrollTo().assertExists()

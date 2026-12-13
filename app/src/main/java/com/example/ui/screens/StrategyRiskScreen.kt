@@ -122,6 +122,7 @@ fun StrategyRiskScreen(
     ) -> Unit = { inst, tf, id, stake, _, _, _, _ ->
         onRunBacktest(inst, tf, id, stake)
     },
+    onExportFeedback: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -565,7 +566,8 @@ fun StrategyRiskScreen(
                         availableInstruments = availableInstruments,
                         onRunCustomBacktest = onRunCustomBacktest,
                         onRunBuiltInBacktest = onRunBuiltInBacktest,
-                        onSaveCustomStrategy = onSaveStrategy
+                        onSaveCustomStrategy = onSaveStrategy,
+                        onExportFeedback = onExportFeedback
                     )
                 }
             }

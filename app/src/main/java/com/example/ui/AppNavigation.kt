@@ -475,7 +475,8 @@ private fun LocalTradingShell(
                                         payoutRateOverride = payout,
                                         initialCapital = cap
                                     )
-                                }
+                                },
+                                onExportFeedback = viewModel::notifyMessage
                             )
                         }
                         composable(NavRoutes.PNL) {

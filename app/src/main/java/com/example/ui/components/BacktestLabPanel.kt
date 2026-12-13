@@ -1,22 +1,31 @@
 package com.example.ui.components
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Science
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
@@ -45,9 +54,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.engine.BacktestCsvExporter
 import com.example.engine.LocalBacktestEngine
 import com.example.engine.LocalStrategySelectorEngine
 import com.example.model.AutoBacktestGateStatus
@@ -56,8 +67,6 @@ import com.example.model.BacktestReport
 import com.example.model.CustomBacktestStrategySpec
 import com.example.model.CustomIndicatorRule
 import com.example.model.CustomRuleCombinator
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import com.example.model.InstrumentSpec
 import com.example.model.SUPPORTED_INSTRUMENTS
 import com.example.model.StrategyConfig
@@ -105,6 +114,7 @@ fun BacktestLabPanel(
         onRunBacktest(inst, tf, id, stake)
     },
     onSaveCustomStrategy: (StrategyConfig) -> Unit = {},
+    onExportFeedback: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tradingColors = LocalTradingColors.current
@@ -720,7 +730,10 @@ fun BacktestLabPanel(
         }
 
         if (report != null) {
-            BacktestResultsCard(report = report)
+            BacktestResultsCard(
+                report = report,
+                onExportFeedback = onExportFeedback
+            )
         }
     }
 }
@@ -756,12 +769,37 @@ private fun BacktestSliderRow(
 }
 
 @Composable
-private fun BacktestResultsCard(report: BacktestReport) {
+private fun BacktestResultsCard(
+    report: BacktestReport,
+    onExportFeedback: (String) -> Unit = {}
+) {
+    val context = LocalContext.current
     val tradingColors = LocalTradingColors.current
     val netPositive = report.netPnl >= 0.0
     val netColor = if (netPositive) tradingColors.bullish else tradingColors.bearish
     val endingBalance = (report.initialCapital + report.netPnl).coerceAtLeast(0.0)
     var tradeOutcomeFilter by remember(report) { mutableStateOf("ALL") }
+
+    fun writeCsvUri(uri: Uri) {
+        runCatching {
+            val csv = BacktestCsvExporter.toCsv(report)
+            val stream = context.contentResolver.openOutputStream(uri)
+                ?: error("ไม่สามารถเปิดไฟล์ปลายทางได้")
+            stream.use { it.write(csv.toByteArray(Charsets.UTF_8)) }
+        }.onSuccess {
+            onExportFeedback("ส่งออกผล Backtest CSV (${report.totalTrades} ไม้) สำเร็จ")
+        }.onFailure { err ->
+            onExportFeedback("ส่งออก Backtest CSV ไม่สำเร็จ: ${err.localizedMessage}")
+        }
+    }
+
+    val csvExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        if (uri != null) {
+            writeCsvUri(uri)
+        }
+    }
 
     Surface(
         color = tradingColors.surfaceElevated,
@@ -815,6 +853,33 @@ private fun BacktestResultsCard(report: BacktestReport) {
                         color = netColor
                     )
                 }
+            }
+
+            OutlinedButton(
+                onClick = {
+                    csvExportLauncher.launch(BacktestCsvExporter.buildSuggestedFileName(report))
+                },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, tradingColors.cyan.copy(alpha = 0.65f)),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("export_backtest_csv_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = "ส่งออกผล Backtest เป็น CSV",
+                    tint = tradingColors.cyan
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "ส่งออกผล Backtest & Trade Logs (CSV)",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = tradingColors.cyan,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
             }
 
             // Primary Performance Metrics Row 1: Win Rate, Profit Factor, Max Drawdown

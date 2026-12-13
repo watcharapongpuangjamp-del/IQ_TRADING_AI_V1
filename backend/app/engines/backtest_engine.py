@@ -135,6 +135,6 @@ class WalkForwardBacktestEngine:
             "initial_capital": round(effective_initial, 2),
             "return_on_capital_pct": return_on_capital_pct,
             "source_label": source_label,
-            "equity_curve": equity_curve[-80:],
-            "simulated_trades": simulated_trades[-40:],
+            "equity_curve": equity_curve[-120:],
+            "simulated_trades": simulated_trades[-500:],
         }
